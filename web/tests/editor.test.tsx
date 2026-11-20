@@ -46,7 +46,8 @@ const make = (): MapDoc => ({
   meta: defaults(),
 });
 function setup(disabled = false) {
-  const onChange = vi.fn(),
+  const onMapInfo = vi.fn(),
+    onChange = vi.fn(),
     ref = createRef<EditorHandle>();
   const result = render(
     <Editor
@@ -54,6 +55,7 @@ function setup(disabled = false) {
       doc={make()}
       t={t}
       disabled={disabled}
+      onMapInfo={onMapInfo}
       undoCount={0}
       redoCount={0}
       onUndo={vi.fn()}
@@ -63,10 +65,16 @@ function setup(disabled = false) {
       run={async (task) => task()}
     />,
   );
-  return { ...result, onChange, ref };
+  return { ...result, onChange, onMapInfo, ref };
 }
 beforeEach(cleanup);
 describe('editor controls', () => {
+  it('opens map info from the properties panel', () => {
+    const { onMapInfo, onChange } = setup();
+    fireEvent.click(screen.getByRole('button', { name: t('mapInfo'), exact: true }));
+    expect(onMapInfo).toHaveBeenCalledTimes(1);
+    expect(onChange).not.toHaveBeenCalled();
+  });
   it('does not create or dirty a mask by opening its tab', () => {
     const { onChange } = setup();
     fireEvent.click(screen.getByRole('button', { name: '진입 금지', exact: true }));

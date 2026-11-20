@@ -32,9 +32,6 @@ import { AccountMenu } from './AccountMenu';
 import { Library } from './Library';
 import { WorkspaceDialog, JoinWorkspaceDialog } from './WorkspaceDialog';
 import {
-  acquireLease,
-  releaseLease,
-  maintainEditLease,
   reserveMapId,
   watchLeases,
   watchWorkspaces,
@@ -43,9 +40,9 @@ import {
   withLease,
   forceReleaseLease,
   type Workspace,
-  type EditContext,
   type EditLease,
 } from './workspaces';
+import { startWorkspaceEdit, type WorkspaceEdit } from './edit-lease';
 import { safeName, type MapDoc, type NamedFile } from './map';
 import { MapHistory, type PixelEdit } from './history';
 import { MapInfoDialog } from './MapInfoDialog';
@@ -153,7 +150,7 @@ export default function App() {
     [nameDraft, setNameDraft] = useState<string | null>(null),
     [session, setSession] = useState(0);
   const [editingWorkspaceId, setEditingWorkspaceId] = useState<string>(),
-    [editContext, setEditContext] = useState<EditContext>(),
+    [workspaceEdit, setWorkspaceEdit] = useState<WorkspaceEdit>(),
     [leaseWorkspace, setLeaseWorkspace] = useState<string>(),
     [leases, setLeases] = useState<EditLease[]>([]),
     [clock, setClock] = useState(Date.now());
@@ -193,6 +190,7 @@ export default function App() {
     return () => window.removeEventListener('popstate', changed);
   }, []);
   currentRef.current = current;
+  const editContext = workspaceEdit?.context;
   const leaseScope = editingWorkspaceId ?? workspaceId;
   const activeLease =
     leaseWorkspace === leaseScope ? leases.find((lease) => lease.id === cloud?.id) : undefined;
@@ -243,7 +241,7 @@ export default function App() {
         setRecords([]);
         setDirty(true);
         historyRef.current = new MapHistory();
-        setEditContext(undefined);
+        setWorkspaceEdit(undefined);
       }
       owner.current = next?.uid || null;
       setUser(next);
@@ -257,7 +255,7 @@ export default function App() {
     if (!user) {
       setRoleReady(true);
       setWorkspaceId(undefined);
-      setEditContext(undefined);
+      setWorkspaceEdit(undefined);
       return;
     }
     void refreshAdminRole()
@@ -350,13 +348,11 @@ export default function App() {
     };
   }, [leaseScope, leases, showingCountdown]);
   useEffect(() => {
-    if (!editContext) return;
-    const stop = maintainEditLease(editContext);
+    if (!workspaceEdit) return;
     return () => {
-      stop();
-      void releaseLease(editContext).catch(() => {});
+      void workspaceEdit.leave().catch(() => {});
     };
-  }, [editContext]);
+  }, [workspaceEdit]);
   useEffect(() => {
     const handler = () => setOnline(navigator.onLine);
     window.addEventListener('online', handler);
@@ -383,7 +379,7 @@ export default function App() {
     setCurrent(next);
     setDirty(historyRef.current.dirty);
   }, []);
-  const reset = (map: MapDoc, saved?: CloudRef, context?: EditContext) => {
+  const reset = (map: MapDoc, saved?: CloudRef, activeEdit?: WorkspaceEdit) => {
     currentRef.current = map;
     setCurrent(map);
     setCloud(saved);
@@ -393,7 +389,7 @@ export default function App() {
     setNameDraft(null);
     setSession((v) => v + 1);
     setEditingWorkspaceId(saved?.workspaceId);
-    setEditContext(context);
+    setWorkspaceEdit(activeEdit);
     savedName.current = saved?.revision ? map.name : undefined;
     historyRef.current = new MapHistory(!!saved?.revision);
   };
@@ -453,6 +449,15 @@ export default function App() {
     setDirty(historyRef.current.dirty);
   };
   const leave = () => !current || !unsaved || confirm(t('leave'));
+  const leaveWorkspaceEdit = async () => {
+    try {
+      await workspaceEdit?.leave();
+    } catch {
+      setToast(t('leaseReleaseUnconfirmed'));
+    } finally {
+      setWorkspaceEdit(undefined);
+    }
+  };
   const closeTutorial = () => {
     setTutorialIndex(null);
     setCurrent(null);
@@ -460,7 +465,7 @@ export default function App() {
     setDirty(false);
     setDraft(false);
     setNameDraft(null);
-    setEditContext(undefined);
+    setWorkspaceEdit(undefined);
     setEditingWorkspaceId(undefined);
     setWorkspaceId(tutorialScope.current);
     setInfoOpen(false);
@@ -477,6 +482,7 @@ export default function App() {
         }),
       );
       const map = await job<MapDoc>({ action: 'import', files });
+      await leaveWorkspaceEdit();
       tutorialScope.current = workspaceId;
       setWorkspaceId(undefined);
       setTrash(false);
@@ -498,15 +504,17 @@ export default function App() {
       if (!busy) closeTutorial();
       return;
     }
-    if (busy || !leave()) return;
-    setCurrent(null);
-    setInfoOpen(false);
-    historyRef.current = new MapHistory();
-    setDirty(false);
-    setDraft(false);
-    setNameDraft(null);
-    setEditContext(undefined);
-    setEditingWorkspaceId(undefined);
+    if (busyRef.current || !leave()) return;
+    void run(async () => {
+      await leaveWorkspaceEdit();
+      setCurrent(null);
+      setInfoOpen(false);
+      historyRef.current = new MapHistory();
+      setDirty(false);
+      setDraft(false);
+      setNameDraft(null);
+      setEditingWorkspaceId(undefined);
+    });
   };
   const openFiles = (files: FileList | File[]) => {
     if (tutorialIndex !== null) return;
@@ -523,11 +531,22 @@ export default function App() {
       );
       const map = await job<MapDoc>({ action: 'import', files: data });
       if (workspaceId) {
-        const id = reserveMapId(workspaceId),
-          lease = await acquireLease(workspaceId, id);
-        if (!lease.acquired) throw Error(t('editLocked'));
-        reset(map, { id, revision: '', workspaceId }, lease.context);
-      } else reset(map);
+        const uid = auth.currentUser?.uid,
+          id = reserveMapId(workspaceId),
+          lease = await startWorkspaceEdit(workspaceId, id);
+        if (!lease) throw Error(t('editLocked'));
+        try {
+          await leaveWorkspaceEdit();
+          if (auth.currentUser?.uid !== uid) throw Error(t('accountChanged'));
+          reset(map, { id, revision: '', workspaceId }, lease);
+        } catch (error) {
+          await lease.leave().catch(() => {});
+          throw error;
+        }
+      } else {
+        await leaveWorkspaceEdit();
+        reset(map);
+      }
       setUpload(false);
       closeDesktop();
     });
@@ -561,17 +580,14 @@ export default function App() {
   const openRecord = (record: CloudMap) =>
     void run(async () => {
       const uid = auth.currentUser?.uid;
-      const lease = workspaceId ? await acquireLease(workspaceId, record.id) : undefined;
-      const stop = lease?.acquired ? maintainEditLease(lease.context) : undefined;
+      const lease = workspaceId ? await startWorkspaceEdit(workspaceId, record.id) : undefined;
       try {
         const result = await loadMap(record.id, workspaceId);
         if (auth.currentUser?.uid !== uid) throw Error(t('accountChanged'));
-        reset(result.map, result.cloud, lease?.acquired ? lease.context : undefined);
+        reset(result.map, result.cloud, lease);
       } catch (error) {
-        if (lease?.acquired) await releaseLease(lease.context).catch(() => {});
+        await lease?.leave().catch(() => {});
         throw error;
-      } finally {
-        stop?.();
       }
     });
   const duplicate = (record: CloudMap) =>
@@ -615,9 +631,8 @@ export default function App() {
       if (!editingWorkspaceId) return;
       const uid = auth.currentUser?.uid;
       const id = cloud?.id || reserveMapId(editingWorkspaceId),
-        lease = await acquireLease(editingWorkspaceId, id);
-      if (!lease.acquired) throw Error(t('editLocked'));
-      const stop = maintainEditLease(lease.context);
+        lease = await startWorkspaceEdit(editingWorkspaceId, id);
+      if (!lease) throw Error(t('editLocked'));
       try {
         if (cloud?.revision) {
           const result = await loadMap(id, editingWorkspaceId);
@@ -626,24 +641,22 @@ export default function App() {
             result.cloud.revision !== cloud.revision || result.map.name !== savedName.current;
           if (changed) {
             if (unsaved) throw Error(t('mapChangedWhileEditing'));
-            reset(result.map, result.cloud, lease.context);
+            reset(result.map, result.cloud, lease);
             return;
           }
         }
         setCloud(cloud || { id, revision: '', workspaceId: editingWorkspaceId });
-        setEditContext(lease.context);
+        setWorkspaceEdit(lease);
       } catch (e) {
-        await releaseLease(lease.context).catch(() => {});
+        await lease.leave().catch(() => {});
         throw e;
-      } finally {
-        stop();
       }
     });
   const finishEditing = () =>
     void run(async () => {
       if (unsaved) await persist();
-      if (editContext) await releaseLease(editContext);
-      setEditContext(undefined);
+      await workspaceEdit?.release();
+      setWorkspaceEdit(undefined);
     });
   const remove = (record: CloudMap, trashed: boolean) =>
     void run(async () => {
@@ -655,8 +668,7 @@ export default function App() {
   const signout = () => {
     if (!leave()) return;
     void run(async () => {
-      if (editContext) await releaseLease(editContext).catch(() => {});
-      setEditContext(undefined);
+      await leaveWorkspaceEdit();
       await logout();
       setCurrent(null);
       setInfoOpen(false);
@@ -896,6 +908,7 @@ export default function App() {
             onRedo={() => replay('redo')}
             onChange={commit}
             onDraft={setDraft}
+            onMapInfo={() => setInfoOpen(true)}
             run={run}
           />
         </>

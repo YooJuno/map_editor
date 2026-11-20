@@ -379,13 +379,19 @@ export function maintainEditLease(context: EditContext) {
   }
   return stop;
 }
-export async function releaseLease(context: EditContext) {
+export async function releaseLease(context: EditContext, uid = auth.currentUser?.uid) {
+  if (!uid || auth.currentUser?.uid !== uid) return;
   const ref = doc(wsRef(context.workspaceId), 'locks', context.mapId);
   await network(
     runTransaction(db, async (tx) => {
       const snap = await tx.get(ref),
         data = snap.data();
-      if (data?.uid === current().uid && data.sessionId === context.sessionId && data.active)
+      if (
+        auth.currentUser?.uid === uid &&
+        data?.uid === uid &&
+        data.sessionId === context.sessionId &&
+        data.active
+      )
         tx.update(ref, { active: false, updatedAt: serverTimestamp() });
     }),
   );

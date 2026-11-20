@@ -24,6 +24,7 @@ import {
   SlidersHorizontal,
   ChevronRight,
   Eraser,
+  Info,
 } from 'lucide-react';
 import { MapCanvas, type CanvasHandle, type Selection, type Tool } from './MapCanvas';
 import { job } from './jobs';
@@ -118,6 +119,7 @@ type Props = {
   onRedo: () => void;
   onChange: (doc: MapDoc, edit?: PixelEdit) => void;
   onDraft: (dirty: boolean) => void;
+  onMapInfo?: () => void;
   run: (task: () => Promise<void>) => Promise<void>;
 };
 const toolIcons = {
@@ -145,7 +147,7 @@ const shortcuts: Record<string, Tool> = {
 const fineBrushMax = 32;
 const maxBrushSize = 512;
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(
-  { doc, t, disabled, undoCount, redoCount, onUndo, onRedo, onChange, onDraft, run },
+  { doc, t, disabled, undoCount, redoCount, onUndo, onRedo, onChange, onDraft, onMapInfo, run },
   ref,
 ) {
   const compact = useCompact();
@@ -899,6 +901,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
               negate
             </label>
           </details>
+          {onMapInfo && (
+            <button type="button" className="property-section map-info-entry" onClick={onMapInfo}>
+              <Info size={14} aria-hidden="true" />
+              {t('mapInfo')}
+            </button>
+          )}
         </aside>
       )}
     </fieldset>

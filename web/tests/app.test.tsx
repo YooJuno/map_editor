@@ -106,7 +106,8 @@ vi.mock('../src/workspaces', async (importOriginal) => ({
   },
   reserveMapId: (...args: any[]) => f.reserve(...args),
   withLease: (...args: any[]) => f.lease(...args),
-  acquireLease: (workspaceId: string, mapId: string) => f.acquire(workspaceId, mapId),
+  acquireLease: (workspaceId: string, mapId: string, sessionId: string) =>
+    f.acquire(workspaceId, mapId, sessionId),
   releaseLease: (...args: any[]) => f.release(...args),
   maintainEditLease: () => () => {},
 }));
@@ -284,6 +285,53 @@ describe('library and editor integration', () => {
     expect((screen.getByRole('textbox', { name: '지도 이름' }) as HTMLInputElement).disabled).toBe(
       true,
     );
+  });
+  it('waits for the shared lock release before showing the list and opens the map for editing again', async () => {
+    f.workspaces = [
+      { id: 'team', name: 'Team', memberIds: ['alice'], adminIds: ['alice'], deleted: false },
+    ];
+    let activeSession: string | undefined;
+    f.acquire.mockImplementation(async (workspaceId, mapId, sessionId) => {
+      const acquired = !activeSession;
+      if (acquired) {
+        activeSession = sessionId;
+        f.onLeases([
+          {
+            id: mapId,
+            uid: 'alice',
+            name: 'Alice',
+            sessionId,
+            active: true,
+            updatedAt: { toMillis: Date.now },
+          },
+        ]);
+      }
+      return { acquired, context: { workspaceId, mapId, sessionId } };
+    });
+    let completeRelease!: () => void;
+    const releasePending = new Promise<void>((resolve) => {
+      completeRelease = resolve;
+    });
+    f.release.mockImplementationOnce(async () => {
+      await releasePending;
+      activeSession = undefined;
+      f.onLeases([]);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Team' }));
+    await open();
+    expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('false');
+    const firstSession = activeSession;
+    const back = screen.getByRole('button', { name: '지도 목록', exact: true });
+    fireEvent.click(back);
+    await waitFor(() => expect(f.release).toHaveBeenCalledTimes(1));
+    expect((back as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Office', exact: true })).toBeNull();
+    await act(async () => completeRelease());
+    await open();
+    expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('false');
+    expect(activeSession).not.toBe(firstSession);
+    expect(f.release).toHaveBeenCalledTimes(1);
   });
   it('enables edit after the lock expires and reloads the newest saved revision before editing', async () => {
     vi.useFakeTimers();

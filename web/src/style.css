@@ -977,6 +977,17 @@ details.property-section > summary {
 details.property-section[open] > summary {
   margin-bottom: 18px;
 }
+.map-info-entry {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 7px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+}
 details[open] > summary > svg {
   transform: rotate(90deg);
 }

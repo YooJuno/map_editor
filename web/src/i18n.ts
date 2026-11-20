@@ -20,6 +20,7 @@ const ko = {
   invalidMapInfo: '256 KiB 이하의 올바른 JSON 파일을 선택하세요.',
   heightOrder: '최소 높이는 최대 높이보다 클 수 없습니다.',
   lockExpires: '편집 잠금 만료까지',
+  leaseReleaseUnconfirmed: '편집 잠금 해제를 확인하지 못했습니다. 남은 잠금은 자동으로 풀립니다.',
   mapChangedWhileEditing:
     '다른 편집자가 새 버전을 저장했습니다. 현재 변경을 ZIP으로 내려받은 뒤 지도 목록에서 다시 여세요.',
   more: '더 보기',
@@ -169,6 +170,8 @@ const en: Record<Key, string> = {
   invalidMapInfo: 'Choose a valid JSON object up to 256 KiB.',
   heightOrder: 'The minimum height must be at or below the maximum.',
   lockExpires: 'Time until the edit lock expires',
+  leaseReleaseUnconfirmed:
+    'Could not confirm that the edit lock was released. Any remaining lock will expire automatically.',
   mapChangedWhileEditing:
     'Another editor saved a newer version. Download your changes as a ZIP, then reopen the map from the list.',
   more: 'More',
@@ -319,6 +322,8 @@ const ja: Record<Key, string> = {
   invalidMapInfo: '256 KiB 以下の有効な JSON を選択してください。',
   heightOrder: '最低高さは最高高さ以下にしてください。',
   lockExpires: '編集ロックの期限まで',
+  leaseReleaseUnconfirmed:
+    '編集ロックの解除を確認できませんでした。残っているロックは自動的に解除されます。',
   mapChangedWhileEditing:
     '別の編集者が新しい版を保存しました。現在の変更をZIPでダウンロードしてから地図を開き直してください。',
   more: 'その他',
@@ -466,6 +471,7 @@ const zh: Record<Key, string> = {
   invalidMapInfo: '请选择不超过 256 KiB 的有效 JSON 文件。',
   heightOrder: '最低高度不能超过最高高度。',
   lockExpires: '编辑锁剩余时间',
+  leaseReleaseUnconfirmed: '无法确认编辑锁已解除。剩余的锁会自动过期。',
   mapChangedWhileEditing:
     '其他编辑者已保存新版本。请先将当前修改下载为 ZIP，再从列表重新打开地图。',
   more: '更多',
