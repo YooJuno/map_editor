@@ -2581,3 +2581,126 @@ button.desktop-link {
     overflow-wrap: anywhere;
   }
 }
+
+.tool-rail [data-tour='undo'] {
+  position: relative;
+}
+.history-count {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  color: var(--accent);
+  background: var(--surface);
+  border-radius: 4px;
+  padding: 0 2px;
+  font-size: 9px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.edit-lease-banner .lease-countdown {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.map-info-backdrop {
+  z-index: 90;
+}
+.map-info-modal {
+  display: flex;
+  flex-direction: column;
+  width: 620px;
+  max-height: calc(
+    var(--app-height, 100dvh) - 36px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+  );
+  overflow: hidden;
+}
+.map-info-filename {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.map-info-fields,
+.map-info-heights {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.map-info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 12px;
+}
+.map-info-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 2px;
+  margin: 0 -2px;
+}
+.map-info-modal .modal-heading,
+.map-info-modal .notice {
+  flex-shrink: 0;
+}
+.map-info-fields .form-field {
+  min-width: 0;
+  gap: 6px;
+  margin: 7px 0 10px;
+}
+.map-info-fields .form-field input {
+  min-width: 0;
+  padding: 8px 10px;
+}
+.map-info-section,
+.map-info-heights {
+  border-top: 1px solid var(--line);
+  margin-top: 6px;
+  padding-top: 5px;
+}
+.map-info-section,
+.map-info-heights > .map-info-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.map-info-heights legend {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 0 6px 0 0;
+}
+.map-info-fields textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+.map-info-fields textarea:focus-visible {
+  outline: 1px solid var(--accent);
+}
+.map-info-actions {
+  flex-shrink: 0;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+.brush-distance {
+  margin-top: 4px;
+  padding-right: 5px;
+  text-align: right;
+  color: var(--muted);
+  font-size: 11px;
+}
+@media (max-width: 480px) {
+  .map-info-section,
+  .map-info-heights > .map-info-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .map-info-section > :first-child,
+  .map-info-heights .map-info-grid > :first-child {
+    grid-column: 1 / -1;
+  }
+  .map-info-fields textarea {
+    font-size: 16px;
+  }
+}

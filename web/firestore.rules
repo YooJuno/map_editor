@@ -30,11 +30,13 @@ service cloud.firestore {
         && chunkId == d.revision + '_' + string(d.index)
         && d.data is bytes && d.data.size() > 0 && d.data.size() <= 600000;
     }
+    function leaseUnexpired(lease) {
+      return lease.active && lease.updatedAt + duration.value(30,'s') > request.time;
+    }
     function held(wid, mapId, session) {
       let lease = get(/databases/$(database)/documents/workspaces/$(wid)/locks/$(mapId)).data;
-      return member(wid) && !workspace(wid).deleted && lease.active
-        && lease.uid == request.auth.uid && lease.sessionId == session
-        && lease.updatedAt + duration.value(90,'s') > request.time;
+      return member(wid) && !workspace(wid).deleted && leaseUnexpired(lease)
+        && lease.uid == request.auth.uid && lease.sessionId == session;
     }
     match /users/{uid}/maps/{mapId} {
       allow read: if owner(uid);
@@ -122,12 +124,15 @@ service cloud.firestore {
             && d.uid is string && d.sessionId is string && d.sessionId.size()>0 && d.sessionId.size()<=64
             && d.name is string && d.name.size()<=120 && d.active is bool && d.updatedAt==request.time;
         }
+        function sameSession() {
+          return resource.data.uid == request.auth.uid && resource.data.sessionId == request.resource.data.sessionId;
+        }
         allow read: if member(wid);
         allow create: if member(wid) && !workspace(wid).deleted && validLease() && request.resource.data.uid==request.auth.uid && request.resource.data.active;
         allow update: if member(wid) && !workspace(wid).deleted && validLease()
           && ((request.resource.data.uid==request.auth.uid
-            && ((resource.data.uid==request.auth.uid && resource.data.sessionId==request.resource.data.sessionId)
-              || !resource.data.active || resource.data.updatedAt+duration.value(90,'s')<=request.time))
+            && ((sameSession() && (!request.resource.data.active || leaseUnexpired(resource.data)))
+              || (!sameSession() && request.resource.data.active && !leaseUnexpired(resource.data))))
             || (globalAdmin() && request.resource.data.active==false
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active','updatedAt'])));
         allow delete: if false;

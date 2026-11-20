@@ -1,5 +1,6 @@
 import { parse, stringify } from 'yaml';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
+import { decodeMapInfo, encodeMapInfo, type MapInfo } from './map-info';
 
 export const MAX_PIXELS = 32 * 1024 * 1024;
 export const MAX_CLOUD_BYTES = 20 * 1024 * 1024;
@@ -23,6 +24,7 @@ export type MapDoc = {
   keepout?: Uint8Array;
   speed?: Uint8Array;
   meta: Meta;
+  info?: MapInfo;
 };
 export type NamedFile = { name: string; bytes: Uint8Array };
 export const defaults = (): Meta => ({
@@ -169,6 +171,7 @@ export function exportFiles(doc: MapDoc): Record<string, Uint8Array> {
     );
   }
   files['map-editor.json'] = strToU8(JSON.stringify({ version: 1, map: `${stem}.yaml` }));
+  if (doc.info) files['metadata.json'] = encodeMapInfo(doc.info);
   return files;
 }
 export const pack = (doc: MapDoc) => zipSync(exportFiles(doc), { level: 6 });
@@ -229,10 +232,12 @@ export function importFiles(input: NamedFile[]): MapDoc {
       : undefined;
   if (!mainPgm) throw Error('YAML이 가리키는 PGM을 함께 선택하세요.');
   const image = readPgm(mainPgm.bytes);
+  const metadata = files.get('metadata.json');
   const doc: MapDoc = {
     ...image,
     meta,
     name: basename(mainYaml?.name || mainPgm.name).replace(/\.(pgm|ya?ml)$/i, '') || 'map',
+    ...(metadata ? { info: decodeMapInfo(metadata.bytes) } : {}),
   };
   for (const layer of ['keepout', 'speed'] as const) {
     const yaml =
@@ -346,6 +351,88 @@ export function rotate(doc: MapDoc, degrees: number): MapDoc {
   }
   return out;
 }
+export function brushCenter(point: Point, size: number): Point {
+  const align = size % 2 ? (value: number) => Math.floor(value) + 0.5 : Math.round;
+  return { x: align(point.x), y: align(point.y) };
+}
+
+export function pixelRect(a: Point, b: Point, width: number, height: number): Rect | null {
+  const x = Math.max(0, Math.floor(Math.min(a.x, b.x)));
+  const y = Math.max(0, Math.floor(Math.min(a.y, b.y)));
+  const right = Math.min(width, Math.floor(Math.max(a.x, b.x)) + 1);
+  const bottom = Math.min(height, Math.floor(Math.max(a.y, b.y)) + 1);
+  return x < right && y < bottom ? { x, y, width: right - x, height: bottom - y } : null;
+}
+
+type PaintRow = (row: number, start: number, end: number) => void;
+
+export function paintStroke(
+  w: number,
+  h: number,
+  a: Point,
+  b: Point,
+  size: number,
+  paint: PaintRow,
+): Rect | null {
+  a = brushCenter(a, size);
+  b = brushCenter(b, size);
+  const radius = size / 2,
+    radiusSquared = radius ** 2;
+  const first = Math.max(0, Math.ceil(Math.min(a.y, b.y) - radius - 0.5));
+  const last = Math.min(h - 1, Math.floor(Math.max(a.y, b.y) + radius - 0.5));
+  if (first > last || Math.max(a.x, b.x) + radius < 0.5 || Math.min(a.x, b.x) - radius > w - 0.5)
+    return null;
+
+  // A round stroke is the strip between two endpoint disks. Compute its span
+  // once per map row, even when the endpoints are far outside the image.
+  const dx = b.x - a.x,
+    dy = b.y - a.y,
+    length = Math.hypot(dx, dy);
+  const nx = length ? (-dy * radius) / length : 0,
+    ny = length ? (dx * radius) / length : 0;
+  const corners = [
+    { x: a.x + nx, y: a.y + ny },
+    { x: b.x + nx, y: b.y + ny },
+    { x: b.x - nx, y: b.y - ny },
+    { x: a.x - nx, y: a.y - ny },
+  ];
+  let left = w,
+    right = 0,
+    top = h,
+    bottom = 0;
+  for (let y = first; y <= last; y++) {
+    const scan = y + 0.5;
+    let lo = Infinity,
+      hi = -Infinity;
+    for (const end of [a, b]) {
+      const remaining = radiusSquared - (scan - end.y) ** 2;
+      if (remaining >= 0) {
+        const half = Math.sqrt(remaining);
+        lo = Math.min(lo, end.x - half);
+        hi = Math.max(hi, end.x + half);
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const from = corners[i],
+        to = corners[(i + 1) % 4];
+      if ((from.y <= scan && to.y > scan) || (to.y <= scan && from.y > scan)) {
+        const x = from.x + ((scan - from.y) * (to.x - from.x)) / (to.y - from.y);
+        lo = Math.min(lo, x);
+        hi = Math.max(hi, x);
+      }
+    }
+    const start = Math.max(0, Math.ceil(lo - 0.5 - 1e-8));
+    const end = Math.min(w, Math.floor(hi - 0.5 + 1e-8) + 1);
+    if (start >= end) continue;
+    paint(y, start, end);
+    left = Math.min(left, start);
+    right = Math.max(right, end);
+    top = Math.min(top, y);
+    bottom = y + 1;
+  }
+  return left < right ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+}
+
 export function stroke(
   bytes: Uint8Array,
   w: number,
@@ -354,31 +441,33 @@ export function stroke(
   b: Point,
   size: number,
   value: number,
-): Rect {
-  const radius = Math.max(0.5, size / 2),
-    steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) * 2));
-  const left = Math.max(0, Math.floor(Math.min(a.x, b.x) - radius)),
-    top = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius));
-  const right = Math.min(w, Math.ceil(Math.max(a.x, b.x) + radius)),
-    bottom = Math.min(h, Math.ceil(Math.max(a.y, b.y) + radius));
-  for (let i = 0; i <= steps; i++) {
-    const cx = a.x + ((b.x - a.x) * i) / steps,
-      cy = a.y + ((b.y - a.y) * i) / steps;
-    for (let y = Math.max(0, Math.floor(cy - radius)); y < Math.min(h, Math.ceil(cy + radius)); y++)
-      for (
-        let x = Math.max(0, Math.floor(cx - radius));
-        x < Math.min(w, Math.ceil(cx + radius));
-        x++
-      )
-        if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 <= radius ** 2) bytes[y * w + x] = value;
-  }
-  return { x: left, y: top, width: right - left, height: bottom - top };
+) {
+  return paintStroke(w, h, a, b, size, (row, start, end) =>
+    bytes.fill(value, row * w + start, row * w + end),
+  );
 }
-export function polygon(bytes: Uint8Array, w: number, h: number, points: Point[], value: number) {
-  if (points.length < 3) return;
-  const top = Math.max(0, Math.floor(Math.min(...points.map((p) => p.y)))),
-    bottom = Math.min(h, Math.ceil(Math.max(...points.map((p) => p.y))));
-  for (let y = top; y < bottom; y++) {
+
+export function polygon(
+  bytes: Uint8Array,
+  w: number,
+  h: number,
+  points: Point[],
+  value: number,
+): Rect | null {
+  if (points.length < 3) return null;
+  let minY = h,
+    maxY = 0;
+  for (const point of points) {
+    minY = Math.min(minY, point.y);
+    maxY = Math.max(maxY, point.y);
+  }
+  const first = Math.max(0, Math.ceil(minY - 0.5)),
+    last = Math.min(h, Math.ceil(maxY - 0.5));
+  let left = w,
+    right = 0,
+    top = h,
+    bottom = 0;
+  for (let y = first; y < last; y++) {
     const cuts: number[] = [],
       scan = y + 0.5;
     for (let i = 0; i < points.length; i++) {
@@ -388,13 +477,18 @@ export function polygon(bytes: Uint8Array, w: number, h: number, points: Point[]
         cuts.push(a.x + ((scan - a.y) * (b.x - a.x)) / (b.y - a.y));
     }
     cuts.sort((a, b) => a - b);
-    for (let i = 0; i + 1 < cuts.length; i += 2)
-      bytes.fill(
-        value,
-        y * w + Math.max(0, Math.min(w, Math.ceil(cuts[i] - 0.5))),
-        y * w + Math.max(0, Math.min(w, Math.ceil(cuts[i + 1] - 0.5))),
-      );
+    for (let i = 0; i + 1 < cuts.length; i += 2) {
+      const start = Math.max(0, Math.ceil(cuts[i] - 0.5)),
+        end = Math.min(w, Math.ceil(cuts[i + 1] - 0.5));
+      if (start >= end) continue;
+      bytes.fill(value, y * w + start, y * w + end);
+      left = Math.min(left, start);
+      right = Math.max(right, end);
+      top = Math.min(top, y);
+      bottom = y + 1;
+    }
   }
+  return left < right ? { x: left, y: top, width: right - left, height: bottom - top } : null;
 }
 export function flood(
   bytes: Uint8Array,

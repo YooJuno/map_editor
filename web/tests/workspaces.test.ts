@@ -204,22 +204,39 @@ describe('editing leases and map permissions', () => {
     await signin('bob');
     expect((await ws.acquireLease(id, mapId)).acquired).toBe(true);
   });
-  it('recovers an expired lease and rejects a stale writer', async () => {
+  it('hands off at 30 seconds and prevents the expired session from renewing or saving', async () => {
     const id = await ws.createWorkspace('Team');
     await addBob(id);
     const mapId = ws.reserveMapId(id),
       first = await ws.acquireLease(id, mapId);
-    await env.withSecurityRulesDisabled(async (context) =>
-      updateDoc(doc(context.firestore(), 'workspaces', id, 'locks', mapId), {
-        updatedAt: Timestamp.fromMillis(Date.now() - 120000),
+    const age = (ms: number) =>
+      env.withSecurityRulesDisabled(async (context) =>
+        updateDoc(doc(context.firestore(), 'workspaces', id, 'locks', mapId), {
+          updatedAt: Timestamp.fromMillis(Date.now() - ms),
+        }),
+      );
+    await age(24_000);
+    await signin('bob');
+    expect((await ws.acquireLease(id, mapId)).acquired).toBe(false);
+    await age(32_000);
+    await signin();
+    await assertFails(
+      updateDoc(doc(backend.db, 'workspaces', id, 'locks', mapId), {
+        updatedAt: serverTimestamp(),
       }),
     );
-    await signin('bob');
-    expect((await ws.acquireLease(id, mapId)).acquired).toBe(true);
-    await signin();
     await expect(
       backend.saveMap(map(), 'data:', { id: mapId, revision: '', workspaceId: id }, first.context),
     ).rejects.toThrow();
+    await signin('bob');
+    const successor = await ws.acquireLease(id, mapId);
+    expect(successor.acquired).toBe(true);
+    await backend.saveMap(
+      map(),
+      'data:',
+      { id: mapId, revision: '', workspaceId: id },
+      successor.context,
+    );
   });
   it('denies saving a workspace map without its current lease', async () => {
     const id = await ws.createWorkspace('Team'),

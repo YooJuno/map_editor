@@ -49,12 +49,19 @@ afterAll(async () => {
   await env?.cleanup();
 });
 describe('actual cloud persistence client', () => {
-  it('saves compressed map and masks, then reloads the exact pixels', async () => {
-    const d = map(),
+  it('saves map, masks and map info, then reloads the exact values', async () => {
+    const d = {
+        ...map(),
+        info: {
+          map_version: 1,
+          mapping: { dimension: '2d', point_cloud_dimension: '3d', lidar_height_m: 0.65 },
+        },
+      },
       cloud = await backend.saveMap(d, 'data:image/webp;base64,a'),
       result = await backend.loadMap(cloud.id);
     expect(result.map.pixels).toEqual(d.pixels);
     expect(result.map.speed).toEqual(d.speed);
+    expect(result.map.info).toEqual(d.info);
     expect(result.cloud).toEqual(cloud);
   });
   it('updates an existing map and retains its preceding revision', async () => {

@@ -15,6 +15,7 @@ Use the **?** button in the web app for a guided practice session with the bundl
 3. Save with `Ctrl/Cmd+S`. On desktop, `Ctrl/Cmd+Shift+S` creates a new pair. On the web, download a ZIP for local use.
 
 - Draw a line by clicking its start and end points. Zoom or pan between clicks; Esc cancels.
+- On the web, start pen strokes, lines, and rectangles in the margin. Only the portion over the map is painted.
 - Use the eyedropper beside the colors to match the original gray.
 - Finish polygons with Enter, right-click, or the finish button. Esc cancels.
 - Select a mask region and press Delete to remove it.
@@ -35,7 +36,7 @@ On desktop, save modified masks before changing map geometry; on the web, transf
 Sign in with Google to save maps. On mobile, edits are kept locally during sign-in; tap Save after returning. Create a workspace from the sidebar and share its link.
 Use a map's `⋯` menu to duplicate it, including its masks and settings.
 Joining requires administrator approval unless that setting is disabled.
-Only one session can edit a shared map at a time; other sessions can view and download it.
+Only one session can edit a shared map at a time. If it disconnects, its lock expires within 30 seconds of its last check-in. The next editor opens the latest saved revision.
 
 | Role | Permissions |
 | --- | --- |
@@ -44,6 +45,11 @@ Only one session can edit a shared map at a time; other sessions can view and do
 | Service admin | Manage all shared workspaces, delete/restore workspaces, release edit locks |
 
 Personal maps remain private. Deleted maps and workspaces go to trash.
+
+### Map info (web)
+
+Use the **Map info** button to add or import `metadata.json`. It travels with the map in cloud saves and ZIP downloads.
+`mapping.point_cloud_dimension` records `2d` or `3d` for the source data. The optional LiDAR mounting height and minimum/maximum included heights are metres above ground.
 
 ## Desktop
 

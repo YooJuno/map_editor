@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createRef, type ComponentProps } from 'react';
 import { MapCanvas, type CanvasHandle } from '../src/MapCanvas';
-import { defaults, layerBytes, type Layer, type MapDoc } from '../src/map';
+import { defaults, layerBytes, polygon, type Layer, type MapDoc } from '../src/map';
 let frames: Map<number, FrameRequestCallback>, arcs: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   frames = new Map();
@@ -199,13 +199,23 @@ describe('two-click line drawing', () => {
       expect(next.pixels[7 * 64 + 5]).toBe(255);
     },
   );
-  it('ignores clicks outside the image while awaiting B', () => {
+  it('clips a line that starts and ends outside the image to the intersected row', () => {
     const { pixel, click, props } = setup();
-    pixel(5.5, 7.5);
-    click(5, 5);
+    pixel(-5.5, 7.5);
     expect(props.onStroke).not.toHaveBeenCalled();
-    pixel(30.5, 25.5);
+    click(740, 168);
     expect(props.onStroke).toHaveBeenCalledTimes(1);
+    const [next, bounds] = vi.mocked(props.onStroke).mock.calls[0];
+    expect(bounds).toEqual({ x: 0, y: 6, width: 64, height: 3 });
+    expect(next.pixels.slice(7 * 64, 8 * 64)).toEqual(new Uint8Array(64));
+    expect(next.pixels[0]).toBe(255);
+  });
+  it('leaves the mask absent when a line is entirely in the margin', () => {
+    const { pixel, props, doc } = setup('keepout');
+    pixel(-10, 4);
+    pixel(-10, 39);
+    expect(props.onStroke).not.toHaveBeenCalled();
+    expect(doc.keepout).toBeUndefined();
   });
   it('cancels A when the tool, document, or editing permission changes', () => {
     const { pixel, props, rerender, ref } = setup();
@@ -221,6 +231,42 @@ describe('two-click line drawing', () => {
       expect(props.onStroke).not.toHaveBeenCalled();
       act(() => ref.current!.cancel());
     }
+  });
+});
+
+describe('drawing across the map boundary', () => {
+  it('records a pen stroke that starts in the margin and crosses onto the map', () => {
+    const { props, pointer, rerender } = setup();
+    rerender(<MapCanvas {...props} tool="pen" size={1} />);
+    pointer('pointerDown', 100, 168);
+    pointer('pointerMove', 120, 168);
+    expect(props.onStroke).not.toHaveBeenCalled();
+    pointer('pointerMove', 200, 168);
+    pointer('pointerUp', 208, 168);
+    const [next, bounds] = vi.mocked(props.onStroke).mock.calls[0];
+    expect(bounds).toEqual({ x: 0, y: 7, width: 9, height: 1 });
+    expect(next.pixels[7 * 64 + 8]).toBe(0);
+    expect(next.pixels[6 * 64 + 8]).toBe(255);
+  });
+
+  it('fills only the intersection of the rectangle and mask', () => {
+    const { props, doc, pointer, rerender } = setup('speed');
+    rerender(<MapCanvas {...props} tool="rect" />);
+    pointer('pointerDown', 100, 80);
+    pointer('pointerMove', 159, 119);
+    pointer('pointerUp', 159, 119);
+    const [vertices] = vi.mocked(props.onShape).mock.calls[0];
+    const mask = new Uint8Array(doc.width * doc.height);
+    expect(polygon(mask, doc.width, doc.height, vertices, 30)).toEqual({
+      x: 0,
+      y: 0,
+      width: 2,
+      height: 2,
+    });
+    expect(mask.filter((value) => value === 30)).toHaveLength(4);
+    pointer('pointerDown', 20, 20);
+    pointer('pointerUp', 80, 90);
+    expect(props.onShape).toHaveBeenCalledTimes(1);
   });
 });
 

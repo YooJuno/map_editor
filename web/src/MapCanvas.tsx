@@ -2,7 +2,9 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import {
   layerBytes,
   setLayer,
-  stroke,
+  brushCenter,
+  paintStroke,
+  pixelRect,
   originAt,
   type Layer,
   type MapDoc,
@@ -44,7 +46,7 @@ type Props = {
   rect: Rect | null;
   selection: Selection | null;
   disabled: boolean;
-  onStroke: (doc: MapDoc) => void;
+  onStroke: (doc: MapDoc, bounds: Rect) => void;
   onShape: (points: Point[]) => void;
   onClick: (point: Point) => void;
   onPick: (value: number) => void;
@@ -64,6 +66,7 @@ type Drag = {
   mode: string;
   rect?: Rect;
   scratch?: MapDoc;
+  bounds?: Rect;
   angle?: number;
   axisOffset?: number;
 };
@@ -73,6 +76,17 @@ const rectOf = (a: Point, b: Point): Rect => ({
   width: Math.abs(a.x - b.x),
   height: Math.abs(a.y - b.y),
 });
+function joinRects(a: Rect | undefined, b: Rect): Rect {
+  if (!a) return b;
+  const x = Math.min(a.x, b.x),
+    y = Math.min(a.y, b.y);
+  return {
+    x,
+    y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
+  };
+}
 const clampRect = (r: Rect, d: MapDoc): Rect => {
   const x = Math.max(0, Math.min(d.width - 1, Math.round(r.x))),
     y = Math.max(0, Math.min(d.height - 1, Math.round(r.y)));
@@ -324,17 +338,30 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         ? [...points, ...(hover ? [hover] : [])]
         : lineStart
           ? [lineStart, hover || lineStart]
-          : drag && p.tool === 'rect'
-            ? [drag.start, drag.last]
-            : [];
+          : [];
+      const rectangle =
+        drag?.mode === 'rect' ? pixelRect(drag.start, drag.last, d.width, d.height) : null;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, d.width, d.height);
+      ctx.clip();
+      if (rectangle) {
+        ctx.fillStyle = '#8da6cf33';
+        ctx.fillRect(rectangle.x, rectangle.y, rectangle.width, rectangle.height);
+      }
       if (preview.length) {
         ctx.beginPath();
-        ctx.moveTo(preview[0].x, preview[0].y);
-        if (p.tool === 'rect') {
-          const r = rectOf(preview[0], preview[1]);
-          ctx.rect(r.x, r.y, r.width, r.height);
-        } else for (const q of preview.slice(1)) ctx.lineTo(q.x, q.y);
-        if (p.tool !== 'line') {
+        if (lineStart) {
+          const a = brushCenter(lineStart, p.size),
+            b = brushCenter(hover || lineStart, p.size);
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.lineWidth = p.size;
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = '#8da6cfa0';
+        } else {
+          ctx.moveTo(preview[0].x, preview[0].y);
+          for (const q of preview.slice(1)) ctx.lineTo(q.x, q.y);
           ctx.fillStyle = '#8da6cf33';
           ctx.fill();
         }
@@ -347,12 +374,14 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         }
       }
       if (hover && p.tool === 'pen' && !p.disabled) {
+        const center = brushCenter(hover, p.size);
         ctx.beginPath();
-        ctx.arc(hover.x, hover.y, p.size / 2, 0, Math.PI * 2);
+        ctx.arc(center.x, center.y, p.size / 2, 0, Math.PI * 2);
         ctx.strokeStyle = '#66758d';
         ctx.lineWidth = 1 / z;
         ctx.stroke();
       }
+      ctx.restore();
       const o = originPixel(d),
         a = d.meta.origin[2];
       for (const [offset, color, label] of [
@@ -407,19 +436,28 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     }
     const canPaint = () =>
       latest.current.layer === 'map' || (latest.current.visible && latest.current.opacity > 0);
-    const scratch = () => {
+    const paint = (target: Drag, to: Point, from = target.last) => {
       const p = latest.current,
-        next = { ...p.doc },
         source = layerBytes(p.doc, p.layer);
-      setLayer(next, p.layer, source?.slice() || new Uint8Array(p.doc.width * p.doc.height));
-      return next;
-    };
-    const commitStroke = (doc: MapDoc) => {
-      const p = latest.current,
-        old = layerBytes(p.doc, p.layer),
-        bytes = layerBytes(doc, p.layer)!;
-      if (bytes.some((v, i) => v !== (old?.[i] || 0))) p.onStroke(doc);
-      else caches.clear();
+      let pixels = target.scratch ? layerBytes(target.scratch, p.layer) : undefined;
+      const bounds = paintStroke(p.doc.width, p.doc.height, from, to, p.size, (row, start, end) => {
+        const left = row * p.doc.width + start,
+          right = row * p.doc.width + end;
+        if (!pixels) {
+          const unchanged = source
+            ? source.subarray(left, right).every((value) => value === p.value)
+            : p.value === 0;
+          if (unchanged) return;
+          target.scratch = { ...p.doc };
+          pixels = source?.slice() ?? new Uint8Array(p.doc.width * p.doc.height);
+          setLayer(target.scratch, p.layer, pixels);
+        }
+        pixels.fill(p.value, left, right);
+      });
+      if (target.scratch && bounds) {
+        target.bounds = joinRects(target.bounds, bounds);
+        cache(target.scratch, p.layer, bounds);
+      }
     };
     const down = (e: PointerEvent, capture = true) => {
       const p = latest.current;
@@ -497,42 +535,27 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
           p.onPoints(points.length);
         }
       } else if (p.tool === 'line') {
-        if (at.x < 0 || at.y < 0 || at.x >= p.doc.width || at.y >= p.doc.height) return;
         if (!lineStart) {
           lineStart = at;
           lineDoc = p.doc;
           lineLayer = p.layer;
           p.onLineStart?.(true);
         } else {
-          const start = lineStart,
-            next = scratch();
+          const line: Drag = { start: lineStart, last: lineStart, screen, mode: 'line' };
           lineStart = null;
           lineDoc = null;
           p.onLineStart?.(false);
-          stroke(layerBytes(next, p.layer)!, next.width, next.height, start, at, p.size, p.value);
-          commitStroke(next);
+          paint(line, at);
+          if (line.scratch && line.bounds) p.onStroke(line.scratch, line.bounds);
         }
       } else {
-        if (at.x < 0 || at.y < 0 || at.x >= p.doc.width || at.y >= p.doc.height) return;
         drag = {
           start: at,
           last: at,
           screen,
           mode: p.tool,
-          ...(p.tool === 'pen' ? { scratch: scratch() } : {}),
         };
-        if (drag.scratch) {
-          const r = stroke(
-            layerBytes(drag.scratch, p.layer)!,
-            p.doc.width,
-            p.doc.height,
-            at,
-            at,
-            p.size,
-            p.value,
-          );
-          cache(drag.scratch, p.layer, r);
-        }
+        if (p.tool === 'pen') paint(drag, at);
       }
       request();
     };
@@ -550,17 +573,8 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
           camera.x += screen.x - drag.screen.x;
           camera.y += screen.y - drag.screen.y;
           drag.screen = screen;
-        } else if (drag.mode === 'pen' && drag.scratch) {
-          const r = stroke(
-            layerBytes(drag.scratch, p.layer)!,
-            p.doc.width,
-            p.doc.height,
-            drag.last,
-            at,
-            p.size,
-            p.value,
-          );
-          cache(drag.scratch, p.layer, r);
+        } else if (drag.mode === 'pen') {
+          paint(drag, at);
         } else if (drag.mode === 'rotate') {
           let angle =
             (Math.atan2(at.y - p.doc.height / 2, at.x - p.doc.width / 2) * 180) / Math.PI +
@@ -631,15 +645,16 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         finished = drag!;
       drag = null;
       if (p.disabled) caches.clear();
-      else if (finished.scratch) commitStroke(finished.scratch);
+      else if (finished.scratch && finished.bounds) p.onStroke(finished.scratch, finished.bounds);
       else if (finished.mode === 'rect') {
-        const r = rectOf(finished.start, finished.last);
-        p.onShape([
-          { x: r.x, y: r.y },
-          { x: r.x + r.width, y: r.y },
-          { x: r.x + r.width, y: r.y + r.height },
-          { x: r.x, y: r.y + r.height },
-        ]);
+        const r = pixelRect(finished.start, finished.last, p.doc.width, p.doc.height);
+        if (r)
+          p.onShape([
+            { x: r.x, y: r.y },
+            { x: r.x + r.width, y: r.y },
+            { x: r.x + r.width, y: r.y + r.height },
+            { x: r.x, y: r.y + r.height },
+          ]);
       }
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
       request();

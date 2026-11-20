@@ -42,6 +42,8 @@ import type { Translate } from './i18n';
 import type { TutorialSetup } from './tutorial';
 import { useCompact } from './mobile';
 import { Popover } from './Popover';
+import type { PixelEdit } from './history';
+import type { PaintResult } from './worker';
 export function IconButton({
   title,
   active,
@@ -110,11 +112,11 @@ type Props = {
   doc: MapDoc;
   t: Translate;
   disabled: boolean;
-  canUndo: boolean;
-  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
   onUndo: () => void;
   onRedo: () => void;
-  onChange: (doc: MapDoc) => void;
+  onChange: (doc: MapDoc, edit?: PixelEdit) => void;
   onDraft: (dirty: boolean) => void;
   run: (task: () => Promise<void>) => Promise<void>;
 };
@@ -140,14 +142,17 @@ const shortcuts: Record<string, Tool> = {
   t: 'rotate',
   o: 'origin',
 };
+const fineBrushMax = 32;
+const maxBrushSize = 512;
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(
-  { doc, t, disabled, canUndo, canRedo, onUndo, onRedo, onChange, onDraft, run },
+  { doc, t, disabled, undoCount, redoCount, onUndo, onRedo, onChange, onDraft, run },
   ref,
 ) {
   const compact = useCompact();
   const [layer, setActiveLayer] = useState<Layer>('map'),
     [tool, setTool] = useState<Tool>('pen');
-  const [size, setSize] = useState(8),
+  const [size, setSize] = useState(3),
+    [sizeDraft, setSizeDraft] = useState<string | null>(null),
     [color, setColor] = useState(255),
     [gray, setGray] = useState(205),
     [speed, setSpeed] = useState(30),
@@ -176,6 +181,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
   const displayDoc = useMemo(() => ({ ...doc, meta }), [doc, meta]);
   const draft = JSON.stringify(meta) !== JSON.stringify(doc.meta) || angle !== 0 || rect !== null;
   useEffect(() => {
+    canvas.current?.cancel();
     setMeta(doc.meta);
     setAngle(0);
     setRect(null);
@@ -267,24 +273,27 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     if (!source) return;
     const next = { ...displayDoc },
       bytes = source.slice();
-    for (let i = 0; i < bytes.length; i++) if (selection.mask[i]) bytes[i] = 0;
+    const bounds = selection.bounds;
+    for (let y = bounds.y; y < bounds.y + bounds.height; y++) {
+      const start = y * doc.width + bounds.x;
+      for (let i = start; i < start + bounds.width; i++) if (selection.mask[i]) bytes[i] = 0;
+    }
     setLayer(next, layer, bytes);
-    onChange(next);
+    onChange(next, { layer, bounds });
     setSelection(null);
+  };
+  const paintInput = { width: doc.width, height: doc.height, bytes: layerBytes(doc, layer), value };
+  const painted = (result: PaintResult) => {
+    if (!result) return;
+    const next = { ...displayDoc };
+    setLayer(next, layer, result.bytes);
+    onChange(next, { layer, bounds: result.bounds });
   };
   const shape = (vertices: Point[]) => {
     if (disabled || (layer !== 'map' && (!visible || opacity === 0))) return;
     if (!layerBytes(doc, layer) && value === 0) return;
     void run(async () =>
-      onChange(
-        await job<MapDoc>({
-          action: 'polygon',
-          doc: displayDoc,
-          layer,
-          points: vertices,
-          value,
-        }),
-      ),
+      painted(await job<PaintResult>({ ...paintInput, action: 'polygon', points: vertices })),
     );
   };
   const click = (point: Point) => {
@@ -297,29 +306,19 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
       return;
     }
     if (tool === 'select') {
-      if (layer === 'map') return;
+      if (layer === 'map' || !source) return;
       void run(async () =>
         setSelection(
           await job<Selection | null>({
             action: 'select',
-            doc: displayDoc,
-            layer,
+            ...paintInput,
             point,
-            value,
           }),
         ),
       );
     } else if ((source?.[y * doc.width + x] || 0) !== value)
       void run(async () =>
-        onChange(
-          await job<MapDoc>({
-            action: 'fill',
-            doc: displayDoc,
-            layer,
-            point,
-            value,
-          }),
-        ),
+        painted(await job<PaintResult>({ ...paintInput, action: 'fill', point })),
       );
   };
   useEffect(() => {
@@ -349,7 +348,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
       else if (key === '2') setColor(0);
       else if (key === '3') setColor(gray);
       else if (key === '[') setSize((v) => Math.max(1, v - 1));
-      else if (key === ']') setSize((v) => Math.min(512, v + 1));
+      else if (key === ']') setSize((v) => Math.min(maxBrushSize, v + 1));
       else if ((key === 'delete' || key === 'backspace') && selection) {
         e.preventDefault();
         removeRegion();
@@ -362,14 +361,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   });
+  const widthInMetres = `${Number((size * meta.resolution).toPrecision(4))} m`;
+  const brushWidth = `${size} px · ${widthInMetres}`;
+  const previewWidth = size <= 12 ? size : 12 + Math.log2(size / 12) * 2;
   const brushControls = (
     <div className="brush-control">
-      <span
-        className="brush-preview"
-        role="img"
-        aria-label={`${t('size')} · ${size} px`}
-        title={`${t('size')} · ${size} px`}
-      >
+      <span className="brush-preview" role="img" aria-label={brushWidth} title={brushWidth}>
         <svg viewBox="0 0 48 28" aria-hidden="true">
           <line
             x1="12"
@@ -378,7 +375,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             y2="14"
             stroke="currentColor"
             strokeLinecap="round"
-            strokeWidth={size <= 12 ? size : 12 + Math.log2(size / 12) * 2}
+            strokeWidth={previewWidth}
           />
         </svg>
       </span>
@@ -386,25 +383,32 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         className="brush-slider"
         type="range"
         min={1}
-        max={512}
+        max={fineBrushMax}
         step={1}
         aria-label={t('size')}
-        title={`${t('size')} · ${size} px`}
-        value={size}
+        title={`${t('size')} · 1–${fineBrushMax} px`}
+        value={Math.min(size, fineBrushMax)}
         onChange={(e) => setSize(Number(e.target.value))}
       />
       <input
         className="brush-input"
         type="number"
         min={1}
-        max={512}
+        max={maxBrushSize}
         step={1}
         aria-label={t('size')}
-        title={t('size')}
-        value={size}
-        onChange={(e) =>
-          setSize(Math.max(1, Math.min(512, Math.round(Number(e.target.value) || 1))))
-        }
+        title={brushWidth}
+        value={sizeDraft ?? size}
+        onChange={(e) => {
+          const text = e.target.value,
+            value = Number(text);
+          setSizeDraft(text);
+          if (Number.isInteger(value) && value >= 1 && value <= maxBrushSize) setSize(value);
+        }}
+        onBlur={() => setSizeDraft(null)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+        }}
       />
       <span className="unit">px</span>
     </div>
@@ -485,13 +489,26 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         <div className="rail-divider" />
         <IconButton
           data-tour="undo"
-          title={t('undo')}
-          disabled={disabled || !canUndo}
+          title={`${t('undo')} · ${undoCount}`}
+          aria-label={t('undo')}
+          aria-description={`${t('undo')} · ${undoCount}`}
+          disabled={disabled || !undoCount}
           onClick={onUndo}
         >
           <Undo2 size={18} />
+          {undoCount > 0 && (
+            <span className="history-count" aria-hidden="true">
+              {undoCount.toLocaleString()}
+            </span>
+          )}
         </IconButton>
-        <IconButton title={t('redo')} disabled={disabled || !canRedo} onClick={onRedo}>
+        <IconButton
+          title={`${t('redo')} · ${redoCount}`}
+          aria-label={t('redo')}
+          aria-description={`${t('redo')} · ${redoCount}`}
+          disabled={disabled || !redoCount}
+          onClick={onRedo}
+        >
           <Redo2 size={18} />
         </IconButton>
       </aside>
@@ -564,36 +581,38 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
               >
                 <Pipette size={17} />
               </IconButton>
-              {compact ? (
-                <Popover
-                  className="brush-menu"
-                  label={t('size')}
-                  closeOnAction={false}
-                  trigger={
-                    <>
-                      <svg viewBox="0 0 40 24" aria-hidden="true">
-                        <line
-                          x1="10"
-                          y1="12"
-                          x2="30"
-                          y2="12"
-                          stroke="currentColor"
-                          strokeLinecap="round"
-                          strokeWidth={Math.min(14, size)}
-                        />
-                      </svg>
-                      <span>
-                        {size}
-                        <small> px</small>
-                      </span>
-                    </>
-                  }
-                >
-                  {brushControls}
-                </Popover>
-              ) : (
-                brushControls
-              )}
+              {(tool === 'pen' || tool === 'line') &&
+                (compact ? (
+                  <Popover
+                    className="brush-menu"
+                    label={t('size')}
+                    closeOnAction={false}
+                    trigger={
+                      <>
+                        <svg viewBox="0 0 40 24" aria-hidden="true">
+                          <line
+                            x1="10"
+                            y1="12"
+                            x2="30"
+                            y2="12"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeWidth={previewWidth}
+                          />
+                        </svg>
+                        <span>
+                          {size}
+                          <small> px</small>
+                        </span>
+                      </>
+                    }
+                  >
+                    {brushControls}
+                    <div className="brush-distance">{widthInMetres}</div>
+                  </Popover>
+                ) : (
+                  brushControls
+                ))}
             </>
           )}
           {compact && draft && !panel && (
@@ -648,7 +667,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             rect={rect}
             selection={selection}
             disabled={disabled}
-            onStroke={onChange}
+            onStroke={(next, bounds) => onChange(next, { layer, bounds })}
             onShape={shape}
             onClick={click}
             onPick={(v) => {

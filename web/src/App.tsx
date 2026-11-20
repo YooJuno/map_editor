@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CircleHelp,
   Download,
+  Info,
   LoaderCircle,
   LockKeyhole,
   Save,
@@ -33,19 +34,21 @@ import { WorkspaceDialog, JoinWorkspaceDialog } from './WorkspaceDialog';
 import {
   acquireLease,
   releaseLease,
-  renewLease,
+  maintainEditLease,
   reserveMapId,
   watchLeases,
   watchWorkspaces,
   canManage,
-  leaseActive,
+  leaseRemaining,
   withLease,
   forceReleaseLease,
   type Workspace,
   type EditContext,
   type EditLease,
 } from './workspaces';
-import { layerBytes, safeName, type MapDoc, type NamedFile } from './map';
+import { safeName, type MapDoc, type NamedFile } from './map';
+import { MapHistory, type PixelEdit } from './history';
+import { MapInfoDialog } from './MapInfoDialog';
 import { translator, type Lang } from './i18n';
 import { job } from './jobs';
 import { Tutorial } from './Tutorial';
@@ -151,7 +154,7 @@ export default function App() {
     [session, setSession] = useState(0);
   const [editingWorkspaceId, setEditingWorkspaceId] = useState<string>(),
     [editContext, setEditContext] = useState<EditContext>(),
-    [leaseHeld, setLeaseHeld] = useState(false),
+    [leaseWorkspace, setLeaseWorkspace] = useState<string>(),
     [leases, setLeases] = useState<EditLease[]>([]),
     [clock, setClock] = useState(Date.now());
   const [busy, setBusy] = useState(false),
@@ -159,18 +162,16 @@ export default function App() {
     [tutorialIndex, setTutorialIndex] = useState<number | null>(null),
     [toast, setToast] = useState(''),
     [upload, setUpload] = useState(false),
+    [infoOpen, setInfoOpen] = useState(false),
     [trash, setTrash] = useState(false),
     [rename, setRename] = useState<{ id: string; name: string } | null>(null),
     [online, setOnline] = useState(navigator.onLine),
     [joinLink, setJoinLink] = useState<string | null>(() =>
       new URLSearchParams(location.search).get('workspace'),
     );
-  const [, renderHistory] = useState(0),
-    currentRef = useRef<MapDoc | null>(null),
-    historyRef = useRef<{ past: MapDoc[]; future: MapDoc[] }>({
-      past: [],
-      future: [],
-    }),
+  const currentRef = useRef<MapDoc | null>(null),
+    historyRef = useRef(new MapHistory()),
+    savedName = useRef<string | undefined>(undefined),
     previousWorkspaces = useRef<Workspace[]>([]),
     owner = useRef<string | null>(null),
     busyRef = useRef(false),
@@ -192,12 +193,23 @@ export default function App() {
     return () => window.removeEventListener('popstate', changed);
   }, []);
   currentRef.current = current;
+  const leaseScope = editingWorkspaceId ?? workspaceId;
+  const activeLease =
+    leaseWorkspace === leaseScope ? leases.find((lease) => lease.id === cloud?.id) : undefined;
+  const remaining = leaseRemaining(activeLease, clock);
+  const leaseHeld =
+    online &&
+    remaining > 0 &&
+    !!editContext &&
+    activeLease?.uid === user?.uid &&
+    activeLease?.sessionId === editContext.sessionId;
+  const holder = remaining > 0 ? activeLease : undefined;
+  const showingCountdown = !!current && !!holder && !leaseHeld;
   const selectedWorkspace = workspaces.find((w) => w.id === workspaceId && !w.deleted),
     workspaceManager = canManage(selectedWorkspace, globalAdmin),
     nameChanged = !!nameDraft?.trim() && nameDraft.trim() !== current?.name,
     unsaved = dirty || draft || nameChanged,
-    readOnly = !!editingWorkspaceId && (!editContext || !leaseHeld || !online),
-    holder = leases.find((l) => l.id === cloud?.id && leaseActive(l, clock));
+    readOnly = !!editingWorkspaceId && !leaseHeld;
   const run = useCallback(async (task: () => Promise<void>) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -230,6 +242,7 @@ export default function App() {
         setCloud(undefined);
         setRecords([]);
         setDirty(true);
+        historyRef.current = new MapHistory();
         setEditContext(undefined);
       }
       owner.current = next?.uid || null;
@@ -293,40 +306,55 @@ export default function App() {
       (e) => {
         setListError(errorMessage(e));
         setListReady(true);
-        if (workspaceId) setLeaseHeld(false);
       },
       workspaceId,
     );
   }, [user?.uid, workspaceId, reload]);
   useEffect(() => {
     setLeases([]);
-    if (!workspaceId || !user) return;
-    return watchLeases(workspaceId, setLeases, () => setLeaseHeld(false));
-  }, [workspaceId, user?.uid]);
-  useEffect(() => {
-    if (!workspaceId && !editContext) return;
-    const timer = setInterval(() => setClock(Date.now()), 5000);
-    return () => clearInterval(timer);
-  }, [workspaceId, editContext]);
-  useEffect(() => {
-    const lease = leases.find((l) => l.id === editContext?.mapId);
-    setLeaseHeld(
-      !!editContext &&
-        online &&
-        leaseActive(lease, clock) &&
-        lease?.uid === user?.uid &&
-        lease?.sessionId === editContext.sessionId,
+    setLeaseWorkspace(leaseScope);
+    if (!leaseScope || !user) return;
+    return watchLeases(
+      leaseScope,
+      (next) => {
+        setClock(Date.now());
+        setLeases(next);
+      },
+      () => setLeases([]),
     );
-  }, [leases, editContext, clock, online, user?.uid]);
+  }, [leaseScope, user?.uid]);
+  useEffect(() => {
+    if (!leaseScope || !leases.length) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const now = Date.now();
+      setClock(now);
+      let nextExpiry = Infinity;
+      for (const lease of leases) {
+        const left = leaseRemaining(lease, now);
+        if (left > 0) nextExpiry = Math.min(left, nextExpiry);
+      }
+      if (Number.isFinite(nextExpiry)) {
+        timer = setTimeout(tick, showingCountdown ? Math.min(1000, nextExpiry) : nextExpiry);
+      }
+    };
+    const resync = () => {
+      clearTimeout(timer);
+      tick();
+    };
+    resync();
+    document.addEventListener('visibilitychange', resync);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resync);
+    };
+  }, [leaseScope, leases, showingCountdown]);
   useEffect(() => {
     if (!editContext) return;
-    const context = editContext,
-      timer = setInterval(() => {
-        void renewLease(context).catch(() => setLeaseHeld(false));
-      }, 25000);
+    const stop = maintainEditLease(editContext);
     return () => {
-      clearInterval(timer);
-      void releaseLease(context).catch(() => {});
+      stop();
+      void releaseLease(editContext).catch(() => {});
     };
   }, [editContext]);
   useEffect(() => {
@@ -348,44 +376,26 @@ export default function App() {
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
   }, [current, unsaved, busy]);
-  const commit = useCallback((next: MapDoc) => {
+  const commit = useCallback((next: MapDoc, edit?: PixelEdit) => {
     const old = currentRef.current;
-    if (old && old !== next) {
-      historyRef.current.past.push(old);
-      historyRef.current.future = [];
-      const memory = () => {
-        const seen = new Set<ArrayBufferLike>();
-        for (const d of [...historyRef.current.past, next])
-          for (const layer of ['map', 'keepout', 'speed'] as const) {
-            const b = layerBytes(d, layer);
-            if (b) seen.add(b.buffer);
-          }
-        return [...seen].reduce((sum, b) => sum + b.byteLength, 0);
-      };
-      while (
-        historyRef.current.past.length > 20 ||
-        (historyRef.current.past.length && memory() > 96 * 1024 * 1024)
-      )
-        historyRef.current.past.shift();
-    }
+    if (!old || old === next || !historyRef.current.record(old, next, edit)) return;
     currentRef.current = next;
     setCurrent(next);
-    setDirty(true);
-    renderHistory((v) => v + 1);
+    setDirty(historyRef.current.dirty);
   }, []);
   const reset = (map: MapDoc, saved?: CloudRef, context?: EditContext) => {
     currentRef.current = map;
     setCurrent(map);
     setCloud(saved);
     setDirty(!saved?.revision);
+    setInfoOpen(false);
     setDraft(false);
     setNameDraft(null);
     setSession((v) => v + 1);
     setEditingWorkspaceId(saved?.workspaceId);
     setEditContext(context);
-    setLeaseHeld(!!context);
-    historyRef.current = { past: [], future: [] };
-    renderHistory((v) => v + 1);
+    savedName.current = saved?.revision ? map.name : undefined;
+    historyRef.current = new MapHistory(!!saved?.revision);
   };
   useEffect(() => {
     const key = new URLSearchParams(location.search).get('authDraft');
@@ -434,19 +444,13 @@ export default function App() {
       throw error;
     }
   };
-  const undo = () => {
-    if (!current || busyRef.current || readOnly || !historyRef.current.past.length) return;
-    historyRef.current.future.push(current);
-    setCurrent(historyRef.current.past.pop()!);
-    setDirty(true);
-    renderHistory((v) => v + 1);
-  };
-  const redo = () => {
-    if (!current || busyRef.current || readOnly || !historyRef.current.future.length) return;
-    historyRef.current.past.push(current);
-    setCurrent(historyRef.current.future.pop()!);
-    setDirty(true);
-    renderHistory((v) => v + 1);
+  const replay = (direction: 'undo' | 'redo') => {
+    if (!currentRef.current || busyRef.current || readOnly) return;
+    const next = historyRef.current[direction](currentRef.current);
+    if (!next) return;
+    currentRef.current = next;
+    setCurrent(next);
+    setDirty(historyRef.current.dirty);
   };
   const leave = () => !current || !unsaved || confirm(t('leave'));
   const closeTutorial = () => {
@@ -459,7 +463,8 @@ export default function App() {
     setEditContext(undefined);
     setEditingWorkspaceId(undefined);
     setWorkspaceId(tutorialScope.current);
-    historyRef.current = { past: [], future: [] };
+    setInfoOpen(false);
+    historyRef.current = new MapHistory();
   };
   const startTutorial = () => {
     if (busyRef.current || !leave()) return;
@@ -495,6 +500,8 @@ export default function App() {
     }
     if (busy || !leave()) return;
     setCurrent(null);
+    setInfoOpen(false);
+    historyRef.current = new MapHistory();
     setDirty(false);
     setDraft(false);
     setNameDraft(null);
@@ -533,6 +540,7 @@ export default function App() {
     if (map !== prepared) commit(map);
     setNameDraft(null);
     if (tutorialIndex !== null) {
+      historyRef.current.markSaved();
       setDirty(false);
       setDraft(false);
       setToast(tutorialLabels[lang].saved);
@@ -541,6 +549,8 @@ export default function App() {
     if (!auth.currentUser && !(await signIn(map))) return;
     const result = await saveMap(map, thumbnail(map), cloud, editContext);
     setCloud(result);
+    savedName.current = map.name;
+    historyRef.current.markSaved();
     setDirty(false);
     setDraft(false);
     setToast(t('saved'));
@@ -550,13 +560,18 @@ export default function App() {
   };
   const openRecord = (record: CloudMap) =>
     void run(async () => {
+      const uid = auth.currentUser?.uid;
       const lease = workspaceId ? await acquireLease(workspaceId, record.id) : undefined;
+      const stop = lease?.acquired ? maintainEditLease(lease.context) : undefined;
       try {
         const result = await loadMap(record.id, workspaceId);
+        if (auth.currentUser?.uid !== uid) throw Error(t('accountChanged'));
         reset(result.map, result.cloud, lease?.acquired ? lease.context : undefined);
       } catch (error) {
         if (lease?.acquired) await releaseLease(lease.context).catch(() => {});
         throw error;
+      } finally {
+        stop?.();
       }
     });
   const duplicate = (record: CloudMap) =>
@@ -598,16 +613,30 @@ export default function App() {
   const editAgain = () =>
     void run(async () => {
       if (!editingWorkspaceId) return;
+      const uid = auth.currentUser?.uid;
       const id = cloud?.id || reserveMapId(editingWorkspaceId),
         lease = await acquireLease(editingWorkspaceId, id);
       if (!lease.acquired) throw Error(t('editLocked'));
-      if (cloud?.revision && !unsaved) {
-        const result = await loadMap(id, editingWorkspaceId);
-        reset(result.map, result.cloud, lease.context);
-      } else {
+      const stop = maintainEditLease(lease.context);
+      try {
+        if (cloud?.revision) {
+          const result = await loadMap(id, editingWorkspaceId);
+          if (auth.currentUser?.uid !== uid) throw Error(t('accountChanged'));
+          const changed =
+            result.cloud.revision !== cloud.revision || result.map.name !== savedName.current;
+          if (changed) {
+            if (unsaved) throw Error(t('mapChangedWhileEditing'));
+            reset(result.map, result.cloud, lease.context);
+            return;
+          }
+        }
         setCloud(cloud || { id, revision: '', workspaceId: editingWorkspaceId });
         setEditContext(lease.context);
-        setLeaseHeld(true);
+      } catch (e) {
+        await releaseLease(lease.context).catch(() => {});
+        throw e;
+      } finally {
+        stop();
       }
     });
   const finishEditing = () =>
@@ -615,7 +644,6 @@ export default function App() {
       if (unsaved) await persist();
       if (editContext) await releaseLease(editContext);
       setEditContext(undefined);
-      setLeaseHeld(false);
     });
   const remove = (record: CloudMap, trashed: boolean) =>
     void run(async () => {
@@ -631,6 +659,8 @@ export default function App() {
       setEditContext(undefined);
       await logout();
       setCurrent(null);
+      setInfoOpen(false);
+      historyRef.current = new MapHistory();
       setCloud(undefined);
       setDirty(false);
       setTutorialIndex(null);
@@ -651,10 +681,11 @@ export default function App() {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && current) {
         e.preventDefault();
-        if (!busyRef.current && !upload && !rename && !workspaceDialog) save();
+        if (!busyRef.current && !upload && !infoOpen && !rename && !workspaceDialog) save();
       }
       if (e.key === 'Escape' && !busyRef.current) {
         setUpload(false);
+        setInfoOpen(false);
         setRename(null);
         setWorkspaceDialog(null);
       }
@@ -752,6 +783,9 @@ export default function App() {
                 >
                   <Download size={18} />
                 </IconButton>
+                <IconButton title={t('mapInfo')} disabled={busy} onClick={() => setInfoOpen(true)}>
+                  <Info size={18} />
+                </IconButton>
               </>
             )}
 
@@ -782,6 +816,10 @@ export default function App() {
             <button onClick={() => download()}>
               <Download size={17} />
               {t('download')} · ZIP
+            </button>
+            <button onClick={() => setInfoOpen(true)}>
+              <Info size={17} />
+              {t('mapInfo')}
             </button>
             <button disabled={tutorialIndex !== null} onClick={startTutorial}>
               <CircleHelp size={17} />
@@ -831,6 +869,11 @@ export default function App() {
                     ? `${holder.name} · ${t('editing')}`
                     : t('viewOnly')}
               </span>
+              {showingCountdown && (
+                <span className="lease-countdown" title={t('lockExpires')}>
+                  {Math.ceil(remaining / 1000)} s
+                </span>
+              )}
               <div className="spacer" />
               <button
                 className="small-button"
@@ -847,10 +890,10 @@ export default function App() {
             doc={current}
             t={t}
             disabled={busy || readOnly}
-            canUndo={!!historyRef.current.past.length}
-            canRedo={!!historyRef.current.future.length}
-            onUndo={undo}
-            onRedo={redo}
+            undoCount={historyRef.current.undoCount}
+            redoCount={historyRef.current.redoCount}
+            onUndo={() => replay('undo')}
+            onRedo={() => replay('redo')}
             onChange={commit}
             onDraft={setDraft}
             run={run}
@@ -901,13 +944,28 @@ export default function App() {
         className="sr-only"
         type="file"
         multiple
-        accept=".pgm,.yaml,.yml,.zip"
+        accept=".pgm,.yaml,.yml,.zip,.json"
         aria-label={t('chooseFiles')}
         onChange={(e) => {
           if (e.target.files) openFiles(e.target.files);
           e.target.value = '';
         }}
       />
+      {infoOpen && current && (
+        <MapInfoDialog
+          name={current.name}
+          info={current.info}
+          readOnly={readOnly || busy}
+          t={t}
+          onClose={() => setInfoOpen(false)}
+          onApply={(info) => {
+            const map = currentRef.current;
+            if (!map || readOnly || busyRef.current) return;
+            if (JSON.stringify(info) !== JSON.stringify(map.info)) commit({ ...map, info });
+            setInfoOpen(false);
+          }}
+        />
+      )}
       {upload && (
         <div
           className="modal-backdrop"

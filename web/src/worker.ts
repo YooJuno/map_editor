@@ -11,18 +11,18 @@ import {
   type NamedFile,
   type Point,
   type Rect,
-  type Layer,
-  layerBytes,
-  setLayer,
 } from './map';
+
+type PaintInput = { width: number; height: number; bytes?: Uint8Array };
+export type PaintResult = { bytes: Uint8Array; bounds: Rect } | null;
 export type Job =
   | { action: 'import'; files: NamedFile[] }
   | { action: 'pack'; doc: MapDoc }
   | { action: 'unpack'; bytes: Uint8Array }
   | { action: 'crop'; doc: MapDoc; rect: Rect }
   | { action: 'rotate'; doc: MapDoc; angle: number }
-  | { action: 'fill' | 'select'; doc: MapDoc; layer: Layer; point: Point; value: number }
-  | { action: 'polygon'; doc: MapDoc; layer: Layer; points: Point[]; value: number };
+  | (PaintInput & { action: 'fill' | 'select'; point: Point; value: number })
+  | (PaintInput & { action: 'polygon'; points: Point[]; value: number });
 self.onmessage = (event: MessageEvent<{ id: number; job: Job }>) => {
   const { id, job } = event.data;
   try {
@@ -45,30 +45,17 @@ self.onmessage = (event: MessageEvent<{ id: number; job: Job }>) => {
         break;
       case 'fill':
       case 'select': {
-        let bytes = layerBytes(job.doc, job.layer);
-        if (!bytes) {
-          bytes = new Uint8Array(job.doc.width * job.doc.height);
-          setLayer(job.doc, job.layer, bytes);
-        }
-        const selection = flood(
-          bytes,
-          job.doc.width,
-          job.doc.height,
-          job.point,
-          job.value,
-          job.action === 'select',
-        );
-        result = job.action === 'select' ? selection : job.doc;
+        const { width, height, point, value } = job;
+        const bytes = job.bytes ?? new Uint8Array(width * height);
+        const area = flood(bytes, width, height, point, value, job.action === 'select');
+        result = job.action === 'select' ? area : area && { bytes, bounds: area.bounds };
         break;
       }
       case 'polygon': {
-        let bytes = layerBytes(job.doc, job.layer);
-        if (!bytes) {
-          bytes = new Uint8Array(job.doc.width * job.doc.height);
-          setLayer(job.doc, job.layer, bytes);
-        }
-        polygon(bytes, job.doc.width, job.doc.height, job.points, job.value);
-        result = job.doc;
+        const { width, height, points, value } = job;
+        const bytes = job.bytes ?? new Uint8Array(width * height);
+        const bounds = polygon(bytes, width, height, points, value);
+        result = bounds && { bytes, bounds };
         break;
       }
     }

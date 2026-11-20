@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { forwardRef, useImperativeHandle } from 'react';
 const f = vi.hoisted(() => ({
   user: {
@@ -26,6 +26,10 @@ const f = vi.hoisted(() => ({
     },
   },
   save: vi.fn(),
+  load: vi.fn(),
+  acquire: vi.fn(),
+  release: vi.fn(),
+  onLeases: (_rows: any[]) => {},
   login: vi.fn(),
   draftRead: vi.fn(),
   draftWrite: vi.fn(),
@@ -80,10 +84,7 @@ vi.mock('../src/firebase', () => ({
     ]);
     return () => {};
   },
-  loadMap: async (id: string, workspaceId?: string) => ({
-    map: f.map,
-    cloud: { id, revision: 'r1', ...(workspaceId ? { workspaceId } : {}) },
-  }),
+  loadMap: (id: string, workspaceId?: string) => f.load(id, workspaceId),
   saveMap: (...args: any[]) => f.save(...args),
   renameMap: vi.fn(),
   trashMap: vi.fn(),
@@ -98,14 +99,16 @@ vi.mock('../src/workspaces', async (importOriginal) => ({
   },
   watchLeases: (_id: string, update: (rows: any[]) => void) => {
     update(f.leases);
-    return () => {};
+    f.onLeases = update;
+    return () => {
+      f.onLeases = () => {};
+    };
   },
   reserveMapId: (...args: any[]) => f.reserve(...args),
   withLease: (...args: any[]) => f.lease(...args),
-  acquireLease: async () => ({
-    acquired: false,
-    context: { workspaceId: 'team', mapId: 'map1', sessionId: 'new' },
-  }),
+  acquireLease: (workspaceId: string, mapId: string) => f.acquire(workspaceId, mapId),
+  releaseLease: (...args: any[]) => f.release(...args),
+  maintainEditLease: () => () => {},
 }));
 vi.mock('../src/Editor', async (importOriginal) => {
   const original = await importOriginal<any>();
@@ -146,6 +149,15 @@ beforeEach(() => {
       action({ workspaceId, sessionId: 'copy-session' }),
     );
   f.save.mockReset().mockResolvedValue({ id: 'map1', revision: 'r2' });
+  f.load.mockReset().mockImplementation(async (id: string, workspaceId?: string) => ({
+    map: f.map,
+    cloud: { id, revision: 'r1', ...(workspaceId ? { workspaceId } : {}) },
+  }));
+  f.acquire.mockReset().mockImplementation(async (workspaceId: string, mapId: string) => ({
+    acquired: false,
+    context: { workspaceId, mapId, sessionId: 'new' },
+  }));
+  f.release.mockReset().mockResolvedValue(undefined);
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () =>
       ({
@@ -162,6 +174,37 @@ async function open() {
   await screen.findByRole('textbox', { name: '지도 이름' });
 }
 describe('library and editor integration', () => {
+  it('stores the source point cloud and the separate height range with the map', async () => {
+    render(<App />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: '지도 정보' }));
+    const dialog = within(screen.getByRole('dialog', { name: '지도 정보' }));
+    fireEvent.change(dialog.getByRole('combobox', { name: '원본 점군' }), {
+      target: { value: '3d' },
+    });
+    fireEvent.change(dialog.getByRole('spinbutton', { name: 'LiDAR 설치 높이' }), {
+      target: { value: '0.85' },
+    });
+    fireEvent.change(dialog.getByRole('spinbutton', { name: '포함한 최소 높이' }), {
+      target: { value: '0.2' },
+    });
+    const max = dialog.getByRole('spinbutton', { name: '포함한 최대 높이' });
+    fireEvent.change(max, { target: { value: '0.1' } });
+    fireEvent.click(dialog.getByRole('button', { name: '적용' }));
+    expect(dialog.getByRole('alert').textContent).toMatch(/최소 높이/);
+    fireEvent.change(max, { target: { value: '1.4' } });
+    fireEvent.click(dialog.getByRole('button', { name: '적용' }));
+    expect(screen.queryByRole('dialog', { name: '지도 정보' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '저장', exact: true }));
+    await waitFor(() => expect(f.save).toHaveBeenCalledOnce());
+    expect(f.save.mock.calls[0][0].info.mapping).toMatchObject({
+      dimension: '2d',
+      point_cloud_dimension: '3d',
+      lidar_height_m: 0.85,
+      min_height_m: 0.2,
+      max_height_m: 1.4,
+    });
+  });
   it('saves an inline name edit with Ctrl+S before the input loses focus', async () => {
     render(<App />);
     await open();
@@ -241,6 +284,75 @@ describe('library and editor integration', () => {
     expect((screen.getByRole('textbox', { name: '지도 이름' }) as HTMLInputElement).disabled).toBe(
       true,
     );
+  });
+  it('enables edit after the lock expires and reloads the newest saved revision before editing', async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    f.workspaces = [
+      { id: 'team', name: 'Team', memberIds: ['alice', 'bob'], adminIds: ['bob'], deleted: false },
+    ];
+    f.leases = [
+      {
+        id: 'map1',
+        uid: 'bob',
+        sessionId: 'occupied',
+        name: 'Bob',
+        active: true,
+        updatedAt: { toMillis: () => startedAt },
+      },
+    ];
+    f.load.mockImplementationOnce(async () => ({
+      map: f.map,
+      cloud: { id: 'map1', revision: 'r1', workspaceId: 'team' },
+    }));
+    f.load.mockResolvedValueOnce({
+      map: { ...f.map, name: 'Latest saved map' },
+      cloud: { id: 'map1', revision: 'r2', workspaceId: 'team' },
+    });
+    const { unmount } = render(<App />);
+    try {
+      await act(async () => {});
+      fireEvent.click(screen.getByRole('button', { name: 'Team' }));
+      await act(async () =>
+        fireEvent.click(screen.getByRole('button', { name: 'Office', exact: true })),
+      );
+      const start = screen.getByRole('button', { name: '편집 시작' }) as HTMLButtonElement;
+      expect(start.disabled).toBe(true);
+      expect(screen.getByText('30 s')).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(29_000);
+      });
+      expect(start.disabled).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(start.disabled).toBe(false);
+      f.acquire.mockImplementationOnce(async () => {
+        f.onLeases([
+          {
+            id: 'map1',
+            uid: 'alice',
+            name: 'Alice',
+            sessionId: 'new',
+            active: true,
+            updatedAt: { toMillis: Date.now },
+          },
+        ]);
+        return {
+          acquired: true,
+          context: { mapId: 'map1', workspaceId: 'team', sessionId: 'new' },
+        };
+      });
+      await act(async () => fireEvent.click(start));
+      expect((screen.getByRole('textbox', { name: '지도 이름' }) as HTMLInputElement).value).toBe(
+        'Latest saved map',
+      );
+      expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('false');
+      expect(f.load).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
   });
 });
 

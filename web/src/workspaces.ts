@@ -15,7 +15,7 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import { auth, db, network, mapCollection, type MapScope } from './firebase';
-export const LEASE_MS = 90000;
+export const LEASE_MS = 30_000;
 export type Workspace = {
   id: string;
   name: string;
@@ -280,14 +280,32 @@ export function watchLeases(
   update: (leases: EditLease[]) => void,
   error: (e: Error) => void,
 ) {
+  let confirmed = new Map<string, EditLease>();
   return onSnapshot(
-    collection(wsRef(id), 'locks'),
-    (s) => update(s.docs.map((d) => ({ ...d.data(), id: d.id }) as EditLease)),
+    query(collection(wsRef(id), 'locks'), where('active', '==', true)),
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      const next = new Map<string, EditLease>();
+      for (const doc of snapshot.docs) {
+        // Keep the last server timestamp while a refresh is pending.
+        const lease = doc.metadata.hasPendingWrites
+          ? confirmed.get(doc.id)
+          : ({ ...doc.data(), id: doc.id } as EditLease);
+        if (lease) next.set(doc.id, lease);
+      }
+      confirmed = next;
+      update([...next.values()]);
+    },
     error,
   );
 }
+export function leaseRemaining(lease: EditLease | undefined, now = Date.now()) {
+  return lease?.active && lease.updatedAt
+    ? Math.max(0, lease.updatedAt.toMillis() + LEASE_MS - now)
+    : 0;
+}
 export function leaseActive(lease: EditLease | undefined, now = Date.now()) {
-  return !!lease?.active && !!lease.updatedAt && lease.updatedAt.toMillis() + LEASE_MS > now;
+  return leaseRemaining(lease, now) > 0;
 }
 export async function acquireLease(
   workspaceId: string,
@@ -300,7 +318,10 @@ export async function acquireLease(
     runTransaction(db, async (tx) => {
       const snap = await tx.get(ref),
         old = snap.data() as EditLease | undefined;
-      if (leaseActive(old) && (old!.uid !== u.uid || old!.sessionId !== sessionId)) return false;
+      const sameSession = old?.uid === u.uid && old.sessionId === sessionId;
+      if (leaseActive(old) && !sameSession) return false;
+      // An expired owner must acquire a fresh session before editing again.
+      if (sameSession && !leaseActive(old)) return false;
       tx.set(ref, {
         uid: u.uid,
         name: u.name,
@@ -313,17 +334,50 @@ export async function acquireLease(
   );
   return { acquired, context: { workspaceId, mapId, sessionId } as EditContext };
 }
+class LeaseLost extends Error {}
 export async function renewLease(context: EditContext) {
   const ref = doc(wsRef(context.workspaceId), 'locks', context.mapId);
   await network(
     runTransaction(db, async (tx) => {
       const snap = await tx.get(ref),
         data = snap.data();
-      if (!data?.active || data.uid !== current().uid || data.sessionId !== context.sessionId)
-        throw Error('편집 잠금을 잃었습니다.');
+      if (
+        !data ||
+        !leaseActive(data as EditLease) ||
+        data.uid !== current().uid ||
+        data.sessionId !== context.sessionId
+      )
+        throw new LeaseLost('편집 잠금을 잃었습니다.');
       tx.update(ref, { updatedAt: serverTimestamp() });
     }),
   );
+}
+
+export function maintainEditLease(context: EditContext) {
+  if (typeof document === 'undefined') return () => {};
+  let renewing = false;
+  const renew = async () => {
+    if (renewing || !navigator.onLine || document.visibilityState === 'hidden') return;
+    renewing = true;
+    try {
+      await renewLease(context);
+    } catch (error) {
+      // Network errors can recover. A lost session needs a new acquisition.
+      if (error instanceof LeaseLost || (error as { code?: string })?.code === 'permission-denied')
+        stop();
+    } finally {
+      renewing = false;
+    }
+  };
+  const timer = setInterval(renew, LEASE_MS / 3);
+  document.addEventListener('visibilitychange', renew);
+  window.addEventListener('online', renew);
+  function stop() {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', renew);
+    window.removeEventListener('online', renew);
+  }
+  return stop;
 }
 export async function releaseLease(context: EditContext) {
   const ref = doc(wsRef(context.workspaceId), 'locks', context.mapId);
@@ -350,9 +404,11 @@ export async function withLease<T>(
 ) {
   const result = await acquireLease(workspaceId, mapId);
   if (!result.acquired) throw Error('다른 사람이 편집 중입니다.');
+  const stop = maintainEditLease(result.context);
   try {
     return await action(result.context);
   } finally {
+    stop();
     await releaseLease(result.context).catch(() => {});
   }
 }

@@ -114,6 +114,40 @@ describe('PGM / YAML', () => {
     expect(result.speed).toEqual(d.speed);
     expect(result.meta.origin).toEqual(d.meta.origin);
   });
+  it('round trips an optional metadata.json without changing ROS YAML or custom fields', () => {
+    const source = map();
+    const info = {
+      map_version: 1,
+      created_at: null,
+      place: '테스트 현장',
+      mapping: {
+        dimension: '2d',
+        point_cloud_dimension: '3d',
+        lidar_height_m: 0.85,
+        min_height_m: -0.02,
+        max_height_m: 1.7,
+        calibration: { reference: 'floor' },
+      },
+      tags: ['robot'],
+    };
+    const files = exportFiles(source);
+    const imported = importFiles([
+      ...Object.entries(files).map(([name, bytes]) => ({ name, bytes })),
+      { name: 'metadata.json', bytes: strToU8(JSON.stringify(info)) },
+    ]);
+    expect(files['metadata.json']).toBeUndefined();
+    expect(imported.info).toEqual(info);
+    expect(exportFiles(imported)['Test map.yaml']).toEqual(files['Test map.yaml']);
+    expect(unpack(pack(imported)).info).toEqual(info);
+    expect(crop(imported, { x: 0, y: 0, width: 2, height: 2 }).info).toEqual(info);
+  });
+  it('rejects a malformed metadata.json before opening the map', () => {
+    const files = exportFiles(map());
+    for (const invalid of ['[1, 2]', '{']) {
+      files['metadata.json'] = strToU8(invalid);
+      expect(() => unpack(zipSync(files))).toThrow('metadata.json');
+    }
+  });
   it('rejects masks with mismatched grids and invalid pixel values', () => {
     const files = exportFiles(map());
     files['Test map_speed.pgm'] = encodePgm(4, 3, new Uint8Array(12).fill(201));
@@ -198,6 +232,24 @@ describe('pixel editing and connected mask selection', () => {
     const pixels = new Uint8Array(100);
     stroke(pixels, 10, 10, { x: 0.5, y: 5.5 }, { x: 9.5, y: 5.5 }, 1, 100);
     expect([...pixels.slice(50, 60)]).toEqual(new Array(10).fill(100));
+  });
+  it('paints one pixel for a 1 px dab at a grid corner and clips very long strokes', () => {
+    const pixels = new Uint8Array(10 * 10);
+    expect(stroke(pixels, 10, 10, { x: 2, y: 3 }, { x: 2, y: 3 }, 1, 100)).toEqual({
+      x: 2,
+      y: 3,
+      width: 1,
+      height: 1,
+    });
+    expect(pixels.filter((value) => value)).toHaveLength(1);
+    const range = 2 ** 32;
+    expect(stroke(pixels, 10, 10, { x: -range, y: 6 }, { x: range, y: 6 }, 1, 30)).toEqual({
+      x: 0,
+      y: 6,
+      width: 10,
+      height: 1,
+    });
+    expect(pixels.filter((value) => value === 30)).toHaveLength(10);
   });
   it('selects four-connected same-value pixels only', () => {
     const pixels = Uint8Array.of(30, 30, 60, 0, 0, 60, 30, 0, 255);
