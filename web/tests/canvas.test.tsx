@@ -4,7 +4,13 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { createRef, type ComponentProps } from 'react';
 import { MapCanvas, type CanvasHandle } from '../src/MapCanvas';
 import { defaults, layerBytes, polygon, type Layer, type MapDoc } from '../src/map';
-let frames: Map<number, FrameRequestCallback>, arcs: ReturnType<typeof vi.fn>;
+let frames: Map<number, FrameRequestCallback>,
+  arcs: ReturnType<typeof vi.fn>,
+  draws: ReturnType<typeof vi.fn>,
+  fills: ReturnType<typeof vi.fn>,
+  translations: ReturnType<typeof vi.fn>,
+  uploads: ReturnType<typeof vi.fn>,
+  resizeCanvas: (width: number, height: number) => void;
 beforeEach(() => {
   frames = new Map();
   let next = 0;
@@ -43,29 +49,48 @@ beforeEach(() => {
     class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) {
-        this.callback(
-          [{ target, contentRect: { width: 800, height: 600 } } as ResizeObserverEntry],
-          this as unknown as ResizeObserver,
-        );
+        resizeCanvas = (width, height) =>
+          this.callback(
+            [{ target, contentRect: { width, height } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+        resizeCanvas(800, 600);
       }
       disconnect() {}
     },
   );
   arcs = vi.fn();
-  const context = new Proxy(
-    {
+  draws = vi.fn();
+  fills = vi.fn();
+  translations = vi.fn();
+  uploads = vi.fn();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+    this: HTMLCanvasElement,
+  ) {
+    const methods = {
+      canvas: this,
       arc: arcs,
-      createImageData: (w: number, h: number) => ({
-        data: new Uint8ClampedArray(w * h * 4),
-        width: w,
-        height: h,
-      }),
-    },
-    { get: (target, key) => (key in target ? target[key as keyof typeof target] : () => {}) },
-  );
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
-    context as unknown as CanvasRenderingContext2D,
-  );
+      drawImage: draws,
+      fillRect(this: CanvasRenderingContext2D) {
+        fills(this.fillStyle);
+      },
+      translate: translations,
+      putImageData(
+        image: ImageData,
+        x: number,
+        y: number,
+        left: number,
+        top: number,
+        width: number,
+        height: number,
+      ) {
+        uploads(image, { x, y, left, top, width, height }, [...image.data.subarray(0, 4)]);
+      },
+    };
+    return new Proxy(methods, {
+      get: (target, key) => (key in target ? target[key as keyof typeof target] : () => {}),
+    }) as unknown as CanvasRenderingContext2D;
+  });
   Object.assign(HTMLCanvasElement.prototype, {
     setPointerCapture: () => {},
     hasPointerCapture: () => false,
@@ -84,12 +109,12 @@ function flush() {
     for (const fn of callbacks) fn(0);
   });
 }
-function setup(layer: Layer = 'map') {
+function setup(layer: Layer = 'map', width = 64, height = 48) {
   const doc: MapDoc = {
     name: 'Office',
-    width: 64,
-    height: 48,
-    pixels: new Uint8Array(64 * 48).fill(255),
+    width,
+    height,
+    pixels: new Uint8Array(width * height).fill(255),
     meta: defaults(),
   };
   const props: ComponentProps<typeof MapCanvas> = {
@@ -134,6 +159,127 @@ function setup(layer: Layer = 'map') {
   const pixel = (x: number, y: number) => click(144 + x * 8, 108 + y * 8);
   return { ...result, props, doc, ref, canvas, pointer, click, pixel };
 }
+
+describe('raster rendering', () => {
+  it('renders a large overview with one small staging buffer and reuses visible tiles when panning', () => {
+    const { props, pointer, rerender, ref } = setup('map', 8192, 1024);
+    rerender(<MapCanvas {...props} tool="hand" ref={ref} />);
+    flush();
+    expect(uploads.mock.calls.length).toBeGreaterThan(1);
+    expect(new Set(uploads.mock.calls.map(([image]) => image)).size).toBe(1);
+    expect(uploads.mock.calls[0][0].data.byteLength).toBeLessThanOrEqual(256 * 1024);
+    const sampledPixels = uploads.mock.calls.reduce((sum, [, r]) => sum + r.width * r.height, 0);
+    expect(sampledPixels).toBeLessThan((props.doc.width * props.doc.height) / 8);
+
+    act(() => ref.current!.actual());
+    flush();
+    expect(draws.mock.calls.at(-1)![0].width).toBeLessThanOrEqual(256);
+    uploads.mockClear();
+    pointer('pointerDown', 400, 300);
+    pointer('pointerMove', 405, 300);
+    pointer('pointerUp', 405, 300);
+    flush();
+    expect(uploads).not.toHaveBeenCalled();
+  });
+
+  it('batches pen damage into one upload and paints the last point before committing', () => {
+    const { props, pointer, rerender } = setup();
+    rerender(<MapCanvas {...props} tool="pen" size={1} />);
+    flush();
+    uploads.mockClear();
+    pointer('pointerDown', 188, 168);
+    pointer('pointerMove', 220, 168);
+    pointer('pointerMove', 252, 168);
+    expect(uploads).not.toHaveBeenCalled();
+    flush();
+    expect(uploads).toHaveBeenCalledOnce();
+    expect(uploads.mock.calls[0][1]).toMatchObject({ x: 5, y: 7, width: 9, height: 1 });
+    expect(uploads.mock.calls[0][2]).toEqual([0, 0, 0, 255]);
+
+    uploads.mockClear();
+    pointer('pointerUp', 276, 168);
+    const next = vi.mocked(props.onStroke).mock.calls[0][0];
+    expect(next.pixels[7 * props.doc.width + 16]).toBe(0);
+    rerender(<MapCanvas {...props} doc={next} tool="pen" size={1} />);
+    flush();
+    expect(uploads).toHaveBeenCalledOnce();
+    expect(uploads.mock.calls[0][1]).toMatchObject({ x: 13, y: 7, width: 4, height: 1 });
+
+    uploads.mockClear();
+    rerender(<MapCanvas {...props} tool="pen" size={1} />);
+    flush();
+    expect(uploads).toHaveBeenCalledOnce();
+    expect(uploads.mock.calls[0][2]).toEqual([255, 255, 255, 255]);
+  });
+
+  it('removes an uncommitted mask preview after cancellation', () => {
+    const { props, pointer, ref, rerender } = setup('keepout');
+    rerender(<MapCanvas {...props} tool="pen" ref={ref} />);
+    flush();
+    draws.mockClear();
+    pointer('pointerDown', 188, 168);
+    flush();
+    expect(draws).toHaveBeenCalledTimes(2);
+    act(() => ref.current!.cancel());
+    draws.mockClear();
+    flush();
+    expect(draws).toHaveBeenCalledOnce();
+    expect(props.onStroke).not.toHaveBeenCalled();
+  });
+
+  it('preserves the centered map point and scale when the canvas resizes', () => {
+    setup();
+    flush();
+    expect(translations.mock.calls[0]).toEqual([144, 108]);
+    translations.mockClear();
+    act(() => resizeCanvas(600, 700));
+    flush();
+    expect(translations.mock.calls[0]).toEqual([44, 158]);
+  });
+
+  it('renders rotation from one cached viewport image and releases it after rotation', () => {
+    const { props, rerender, ref } = setup('map', 8192, 1024);
+    act(() => ref.current!.actual());
+    rerender(<MapCanvas {...props} ref={ref} tool="rotate" angle={17.2} />);
+    flush();
+    expect(draws).toHaveBeenCalledOnce();
+    const preview = draws.mock.calls[0][0] as HTMLCanvasElement;
+    expect(preview.width).toBeGreaterThan(256);
+    expect(preview.width).toBeLessThanOrEqual(4096);
+
+    uploads.mockClear();
+    rerender(<MapCanvas {...props} ref={ref} tool="rotate" angle={17.21} />);
+    flush();
+    expect(uploads).not.toHaveBeenCalled();
+    expect(draws.mock.calls.at(-1)![0]).toBe(preview);
+
+    rerender(<MapCanvas {...props} ref={ref} tool="hand" />);
+    flush();
+    expect(preview.width).toBe(0);
+    expect(preview.height).toBe(0);
+  });
+
+  it('skips unchanged parent renders but redraws when the theme changes', async () => {
+    const { props, rerender, ref } = setup();
+    flush();
+    fills.mockClear();
+    rerender(<MapCanvas {...props} ref={ref} onPosition={vi.fn()} />);
+    flush();
+    expect(fills).not.toHaveBeenCalled();
+    const root = document.documentElement;
+    try {
+      await act(async () => {
+        root.dataset.theme = 'light';
+      });
+      flush();
+      expect(fills).toHaveBeenCalledOnce();
+      expect(fills).toHaveBeenCalledWith('#e5e7ea');
+    } finally {
+      delete root.dataset.theme;
+    }
+  });
+});
+
 describe('two-click line drawing', () => {
   it.each<Layer>(['map', 'keepout', 'speed'])('commits only after B on the %s layer', (layer) => {
     const { props, doc, pixel, pointer } = setup(layer);

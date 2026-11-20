@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   Pencil,
   Minus,
@@ -73,12 +73,14 @@ function NumberField({
   label,
   step = 'any',
   min,
+  readOnly = false,
 }: {
   value: number;
   onChange: (v: number) => void;
   label: string;
   step?: string | number;
   min?: number;
+  readOnly?: boolean;
 }) {
   const [text, setText] = useState(String(value));
   useEffect(() => setText(String(Number(value.toFixed(6)))), [value]);
@@ -88,11 +90,13 @@ function NumberField({
       <input
         aria-label={label}
         type="number"
-        value={text}
+        value={readOnly ? String(value) : text}
+        readOnly={readOnly}
         step={step}
         min={min}
         onChange={(e) => setText(e.target.value)}
         onBlur={() => {
+          if (readOnly) return;
           const next = Number(text);
           if (text !== '' && Number.isFinite(next) && (min === undefined || next >= min))
             onChange(next);
@@ -113,6 +117,7 @@ type Props = {
   doc: MapDoc;
   t: Translate;
   disabled: boolean;
+  readOnly?: boolean;
   undoCount: number;
   redoCount: number;
   onUndo: () => void;
@@ -131,6 +136,11 @@ const toolIcons = {
   select: MousePointer2,
   hand: Hand,
 };
+const geometryIcons = [
+  ['rotate', RotateCcw],
+  ['crop', Crop],
+  ['origin', LocateFixed],
+] as const;
 const shortcuts: Record<string, Tool> = {
   b: 'pen',
   l: 'line',
@@ -147,12 +157,29 @@ const shortcuts: Record<string, Tool> = {
 const fineBrushMax = 32;
 const maxBrushSize = 512;
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(
-  { doc, t, disabled, undoCount, redoCount, onUndo, onRedo, onChange, onDraft, onMapInfo, run },
+  {
+    doc,
+    t,
+    disabled,
+    readOnly = false,
+    undoCount,
+    redoCount,
+    onUndo,
+    onRedo,
+    onChange,
+    onDraft,
+    onMapInfo,
+    run,
+  },
   ref,
 ) {
   const compact = useCompact();
-  const [layer, setActiveLayer] = useState<Layer>('map'),
+  const propertiesId = useId();
+  const [activeLayer, setActiveLayer] = useState<Layer>('map'),
+    [viewedLayer, setViewedLayer] = useState<Layer | null>(null),
     [tool, setTool] = useState<Tool>('pen');
+  const layer = readOnly ? viewedLayer ?? activeLayer : activeLayer;
+  const editable = !disabled && !readOnly;
   const [size, setSize] = useState(3),
     [sizeDraft, setSizeDraft] = useState<string | null>(null),
     [color, setColor] = useState(255),
@@ -178,10 +205,20 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     previousTool = useRef<Tool>('pen');
   const opacity = layer === 'map' ? 0.65 : opacities[layer],
     visible = layer === 'map' || visibility[layer];
-  const geometry = ['crop', 'rotate', 'origin'].includes(tool),
+  const geometryTool =
+    !readOnly && (tool === 'crop' || tool === 'rotate' || tool === 'origin')
+      ? tool
+      : null,
+    paintOptions = !geometryTool && tool !== 'hand' && tool !== 'select',
     value = layer === 'map' ? color : clear ? 0 : layer === 'keepout' ? 100 : speed;
-  const displayDoc = useMemo(() => ({ ...doc, meta }), [doc, meta]);
-  const draft = JSON.stringify(meta) !== JSON.stringify(doc.meta) || angle !== 0 || rect !== null;
+  const metaChanged = useMemo(
+    () => meta !== doc.meta && JSON.stringify(meta) !== JSON.stringify(doc.meta),
+    [doc.meta, meta],
+  );
+  const draftDoc = useMemo(() => (metaChanged ? { ...doc, meta } : doc), [doc, meta, metaChanged]);
+  const displayDoc = readOnly ? doc : draftDoc;
+  const displayMeta = displayDoc.meta;
+  const draft = metaChanged || angle !== 0 || rect !== null;
   useEffect(() => {
     canvas.current?.cancel();
     setMeta(doc.meta);
@@ -195,7 +232,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
   useEffect(() => {
     canvas.current?.cancel();
     setSelection(null);
-  }, [tool, layer, visible]);
+  }, [tool, layer, visible, readOnly]);
   const activate = (next: Tool) => {
     if (next === 'picker') previousTool.current = tool;
     canvas.current?.cancel();
@@ -209,6 +246,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     setTool(next);
   };
   const changeLayer = (next: Layer) => {
+    if (readOnly) {
+      setViewedLayer(next);
+      return;
+    }
     canvas.current?.cancel();
     setMeta(doc.meta);
     setAngle(0);
@@ -218,13 +259,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     setTool('pen');
   };
   const prepare = async () => {
-    if (points) throw Error(t('polygonHint'));
+    if (points && !readOnly) throw Error(t('polygonHint'));
     validateMeta(meta);
-    let next = JSON.stringify(meta) === JSON.stringify(doc.meta) ? doc : displayDoc;
+    let next = draftDoc;
     if (tool === 'rotate' && angle)
       next = await job<MapDoc>({ action: 'rotate', doc: next, angle });
     if (tool === 'crop' && rect) next = await job<MapDoc>({ action: 'crop', doc: next, rect });
-    if (next !== doc) {
+    if (next !== doc && !readOnly) {
       onChange(next);
       setMeta(next.meta);
       setAngle(0);
@@ -260,7 +301,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
   }));
   const apply = () =>
     run(async () => {
-      await prepare();
+      if (editable) await prepare();
     });
   const cancel = () => {
     canvas.current?.cancel();
@@ -270,7 +311,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     setSelection(null);
   };
   const removeRegion = () => {
-    if (!selection || layer === 'map' || disabled) return;
+    if (!selection || layer === 'map' || !editable) return;
     const source = layerBytes(doc, layer);
     if (!source) return;
     const next = { ...displayDoc },
@@ -292,14 +333,14 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     onChange(next, { layer, bounds: result.bounds });
   };
   const shape = (vertices: Point[]) => {
-    if (disabled || (layer !== 'map' && (!visible || opacity === 0))) return;
+    if (!editable || (layer !== 'map' && (!visible || opacity === 0))) return;
     if (!layerBytes(doc, layer) && value === 0) return;
     void run(async () =>
       painted(await job<PaintResult>({ ...paintInput, action: 'polygon', points: vertices })),
     );
   };
   const click = (point: Point) => {
-    if (disabled || (layer !== 'map' && (!visible || opacity === 0))) return;
+    if (!editable || (layer !== 'map' && (!visible || opacity === 0))) return;
     const source = layerBytes(doc, layer),
       x = Math.floor(point.x),
       y = Math.floor(point.y);
@@ -325,15 +366,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
   };
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
       if (
         disabled ||
-        (e.target as HTMLElement).closest(
-          'input, textarea, select, [contenteditable], [data-shortcuts="off"]',
-        ) ||
+        target?.closest('input, textarea, select, [contenteditable], [data-shortcuts="off"]') ||
         e.defaultPrevented
       )
         return;
       const key = e.key.toLowerCase();
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (key === 'f' || key === '0')) {
+        e.preventDefault();
+        if (key === 'f') canvas.current?.fit();
+        else canvas.current?.actual();
+        return;
+      }
+      if (readOnly) return;
       if (e.ctrlKey || e.metaKey) {
         if (key === 'z' && !points) {
           e.preventDefault();
@@ -344,9 +391,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
       if (shortcuts[key] && !(key === 'v' && layer === 'map')) {
         e.preventDefault();
         activate(shortcuts[key]);
-      } else if (key === 'f') canvas.current?.fit();
-      else if (key === '0') canvas.current?.actual();
-      else if (key === '1') setColor(255);
+      } else if (key === '1') setColor(255);
       else if (key === '2') setColor(0);
       else if (key === '3') setColor(gray);
       else if (key === '[') setSize((v) => Math.max(1, v - 1));
@@ -355,7 +400,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         e.preventDefault();
         removeRegion();
       } else if (key === 'escape') cancel();
-      else if (key === 'enter' && geometry) {
+      else if (key === 'enter' && geometryTool && !target?.closest('button, summary, a')) {
         e.preventDefault();
         void apply();
       }
@@ -431,7 +476,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
                 ? t(compact ? 'touchSelectHint' : 'selectHint')
                 : '';
   return (
-    <fieldset className="editor" disabled={disabled}>
+    <fieldset className={readOnly ? 'editor editor-view-only' : 'editor'} disabled={disabled}>
       <aside className="workspace-rail" aria-label="Workspace">
         {(
           [
@@ -442,9 +487,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         ).map(([key, Icon]) => (
           <button
             key={key}
+            type="button"
             data-tour={`layer-${key}`}
             disabled={disabled}
-            className={layer === key && !geometry ? 'rail-item active' : 'rail-item'}
+            aria-label={t(key)}
+            aria-pressed={layer === key && !geometryTool}
+            className={layer === key && !geometryTool ? 'rail-item active' : 'rail-item'}
             onClick={() => changeLayer(key)}
           >
             <Icon size={21} />
@@ -452,213 +500,250 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
           </button>
         ))}
         <div className="rail-divider" />
-        {(
-          [
-            ['rotate', RotateCcw],
-            ['crop', Crop],
-            ['origin', LocateFixed],
-          ] as const
-        ).map(([key, Icon]) => (
+        {readOnly ? (
           <button
-            key={key}
-            data-tour={`layer-${key}`}
-            disabled={disabled}
-            className={tool === key ? 'rail-item active' : 'rail-item'}
-            onClick={() => activate(key)}
+            className={panel ? 'rail-item viewer-properties active' : 'rail-item viewer-properties'}
+            type="button"
+            title={t('properties')}
+            aria-label={t('properties')}
+            aria-expanded={panel}
+            aria-controls={panel ? propertiesId : undefined}
+            onClick={() => setPanel(!panel)}
           >
-            <Icon size={20} />
-            <span>{t(key)}</span>
+            <SlidersHorizontal size={19} />
           </button>
-        ))}
+        ) : (
+          geometryIcons.map(([key, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              data-tour={`layer-${key}`}
+              disabled={disabled}
+              aria-label={t(key)}
+              aria-pressed={tool === key}
+              className={tool === key ? 'rail-item active' : 'rail-item'}
+              onClick={() => activate(key)}
+            >
+              <Icon size={20} />
+              <span>{t(key)}</span>
+            </button>
+          ))
+        )}
       </aside>
-      <aside className="tool-rail" aria-label="Tools">
-        <div className="drawing-tools">
-          {Object.entries(toolIcons)
-            .filter(([key]) => !(compact && layer === 'map' && key === 'select'))
-            .map(([key, Icon]) => (
-              <IconButton
-                key={key}
-                data-tour={`tool-${key}`}
-                title={t(key as keyof typeof toolIcons)}
-                active={tool === key}
-                disabled={disabled || (key === 'select' && layer === 'map')}
-                onClick={() => activate(key as Tool)}
-              >
-                <Icon size={19} />
-              </IconButton>
-            ))}
-        </div>
-        <div className="rail-divider" />
-        <IconButton
-          data-tour="undo"
-          title={`${t('undo')} · ${undoCount}`}
-          aria-label={t('undo')}
-          aria-description={`${t('undo')} · ${undoCount}`}
-          disabled={disabled || !undoCount}
-          onClick={onUndo}
-        >
-          <Undo2 size={18} />
-          {undoCount > 0 && (
-            <span className="history-count" aria-hidden="true">
-              {undoCount.toLocaleString()}
-            </span>
-          )}
-        </IconButton>
-        <IconButton
-          title={`${t('redo')} · ${redoCount}`}
-          aria-label={t('redo')}
-          aria-description={`${t('redo')} · ${redoCount}`}
-          disabled={disabled || !redoCount}
-          onClick={onRedo}
-        >
-          <Redo2 size={18} />
-        </IconButton>
-      </aside>
-      <main className="editor-main">
-        <div className="options-bar">
-          <span className={`layer-label ${layer}`}>{t(layer)}</span>
-          {!geometry && (
-            <>
-              {layer === 'map' ? (
-                <div className="swatches">
-                  {(
-                    [
-                      ['white', 255],
-                      ['black', 0],
-                      ['gray', gray],
-                    ] as const
-                  ).map(([label, v]) => (
-                    <button
-                      key={label}
-                      aria-label={`${t(label)} (${v})`}
-                      title={`${t(label)} · ${v}`}
-                      className={`swatch${color === v ? ' selected' : ''}`}
-                      style={
-                        {
-                          '--swatch': `rgb(${v}, ${v}, ${v})`,
-                        } as React.CSSProperties
-                      }
-                      onClick={() => setColor(v)}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <>
-                  <button
-                    className={`small-button${clear ? '' : ' selected'}`}
-                    aria-label={t(layer)}
-                    title={t(layer)}
-                    onClick={() => setClear(false)}
-                  >
-                    {layer === 'keepout' ? (
-                      compact ? (
-                        <Pencil size={18} />
-                      ) : (
-                        t('keepout')
-                      )
-                    ) : (
-                      `${speed}%`
-                    )}
-                  </button>
-                  <button
-                    data-tour="mask-clear"
-                    className={`text-button${clear ? ' selected' : ''}`}
-                    aria-label={t('clear')}
-                    title={t('clear')}
-                    onClick={() => setClear(true)}
-                  >
-                    {compact ? <Eraser size={18} /> : t('clear')}
-                  </button>
-                </>
-              )}
-              <IconButton
-                data-tour="picker"
-                title={`${t('picker')} (I)`}
-                active={tool === 'picker'}
-                onClick={() => {
-                  previousTool.current = tool;
-                  setTool('picker');
-                }}
-                disabled={disabled}
-              >
-                <Pipette size={17} />
-              </IconButton>
-              {(tool === 'pen' || tool === 'line') &&
-                (compact ? (
-                  <Popover
-                    className="brush-menu"
-                    label={t('size')}
-                    closeOnAction={false}
-                    trigger={
-                      <>
-                        <svg viewBox="0 0 40 24" aria-hidden="true">
-                          <line
-                            x1="10"
-                            y1="12"
-                            x2="30"
-                            y2="12"
-                            stroke="currentColor"
-                            strokeLinecap="round"
-                            strokeWidth={previewWidth}
-                          />
-                        </svg>
-                        <span>
-                          {size}
-                          <small> px</small>
-                        </span>
-                      </>
-                    }
-                  >
-                    {brushControls}
-                    <div className="brush-distance">{widthInMetres}</div>
-                  </Popover>
-                ) : (
-                  brushControls
-                ))}
-            </>
-          )}
-          {compact && draft && !panel && (
-            <div className="geometry-actions">
-              <IconButton title={t('apply')} onClick={() => void apply()}>
-                <Check size={19} />
-              </IconButton>
-              <IconButton title={t('cancel')} onClick={cancel}>
-                <X size={19} />
-              </IconButton>
-            </div>
-          )}
-          {points > 0 && (
-            <div className="inline-actions">
-              <span>{points}</span>
-              <button
-                className="small-button"
-                disabled={points < 3 || disabled}
-                onClick={() => canvas.current?.finish()}
-              >
-                <Check size={14} />
-                {t('finish')}
-              </button>
-              <IconButton title={t('cancel')} onClick={() => canvas.current?.cancel()}>
-                <X size={16} />
-              </IconButton>
-            </div>
-          )}
-          {selection && (
-            <IconButton title={t('selected')} onClick={removeRegion}>
-              <Trash2 size={17} />
-            </IconButton>
-          )}
-          <div className="spacer" />
-          <IconButton title={t('properties')} active={panel} onClick={() => setPanel(!panel)}>
-            <SlidersHorizontal size={18} />
+      {!readOnly && (
+        <aside className="tool-rail" aria-label="Tools">
+          <div className="drawing-tools">
+            {Object.entries(toolIcons)
+              .filter(([key]) => !(layer === 'map' && key === 'select'))
+              .map(([key, Icon]) => (
+                <IconButton
+                  key={key}
+                  data-tour={`tool-${key}`}
+                  title={t(key as keyof typeof toolIcons)}
+                  active={tool === key}
+                  disabled={disabled}
+                  onClick={() => activate(key as Tool)}
+                >
+                  <Icon size={19} />
+                </IconButton>
+              ))}
+          </div>
+          <div className="rail-divider" />
+          <IconButton
+            data-tour="undo"
+            title={`${t('undo')} · ${undoCount}`}
+            aria-label={t('undo')}
+            aria-description={`${t('undo')} · ${undoCount}`}
+            disabled={disabled || !undoCount}
+            onClick={onUndo}
+          >
+            <Undo2 size={18} />
+            {undoCount > 0 && (
+              <span className="history-count" aria-hidden="true">
+                {undoCount.toLocaleString()}
+              </span>
+            )}
           </IconButton>
-        </div>
+          <IconButton
+            title={`${t('redo')} · ${redoCount}`}
+            aria-label={t('redo')}
+            aria-description={`${t('redo')} · ${redoCount}`}
+            disabled={disabled || !redoCount}
+            onClick={onRedo}
+          >
+            <Redo2 size={18} />
+          </IconButton>
+        </aside>
+      )}
+      <main className="editor-main">
+        {!readOnly && (
+          <div className="options-bar">
+            {geometryTool && (
+              <button
+                className="geometry-settings"
+                type="button"
+                aria-label={`${t(geometryTool)} · ${t('properties')}`}
+                aria-expanded={panel}
+                aria-controls={panel ? propertiesId : undefined}
+                onClick={() => setPanel(!panel)}
+              >
+                <SlidersHorizontal size={16} />
+                {t(geometryTool)}
+                {geometryTool === 'rotate' && <span>{Number(angle.toFixed(1))}°</span>}
+              </button>
+            )}
+            {paintOptions && (
+              <>
+                {layer === 'map' ? (
+                  <div className="swatches">
+                    {(
+                      [
+                        ['white', 255],
+                        ['black', 0],
+                        ['gray', gray],
+                      ] as const
+                    ).map(([label, v]) => (
+                      <button
+                        key={label}
+                        aria-label={`${t(label)} (${v})`}
+                        title={`${t(label)} · ${v}`}
+                        className={`swatch${color === v ? ' selected' : ''}`}
+                        style={
+                          {
+                            '--swatch': `rgb(${v}, ${v}, ${v})`,
+                          } as React.CSSProperties
+                        }
+                        onClick={() => setColor(v)}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      className={`small-button${clear ? '' : ' selected'}`}
+                      aria-label={t(layer)}
+                      title={t(layer)}
+                      onClick={() => setClear(false)}
+                    >
+                      {layer === 'keepout' ? (
+                        compact ? (
+                          <Pencil size={18} />
+                        ) : (
+                          t('keepout')
+                        )
+                      ) : (
+                        `${speed}%`
+                      )}
+                    </button>
+                    <button
+                      data-tour="mask-clear"
+                      className={`text-button${clear ? ' selected' : ''}`}
+                      aria-label={t('clear')}
+                      title={t('clear')}
+                      onClick={() => setClear(true)}
+                    >
+                      {compact ? <Eraser size={18} /> : t('clear')}
+                    </button>
+                  </>
+                )}
+                <IconButton
+                  data-tour="picker"
+                  title={`${t('picker')} (I)`}
+                  active={tool === 'picker'}
+                  onClick={() => {
+                    previousTool.current = tool;
+                    setTool('picker');
+                  }}
+                  disabled={disabled}
+                >
+                  <Pipette size={17} />
+                </IconButton>
+                {(tool === 'pen' || tool === 'line') &&
+                  (compact ? (
+                    <Popover
+                      className="brush-menu"
+                      label={t('size')}
+                      closeOnAction={false}
+                      trigger={
+                        <>
+                          <svg viewBox="0 0 40 24" aria-hidden="true">
+                            <line
+                              x1="10"
+                              y1="12"
+                              x2="30"
+                              y2="12"
+                              stroke="currentColor"
+                              strokeLinecap="round"
+                              strokeWidth={previewWidth}
+                            />
+                          </svg>
+                          <span>
+                            {size}
+                            <small> px</small>
+                          </span>
+                        </>
+                      }
+                    >
+                      {brushControls}
+                      <div className="brush-distance">{widthInMetres}</div>
+                    </Popover>
+                  ) : (
+                    brushControls
+                  ))}
+              </>
+            )}
+            {draft && !panel && (
+              <div className="geometry-actions">
+                <button type="button" className="small-button primary" onClick={() => void apply()}>
+                  <Check size={16} />
+                  {t('apply')}
+                </button>
+                <IconButton title={t('cancel')} onClick={cancel}>
+                  <X size={19} />
+                </IconButton>
+              </div>
+            )}
+            {points > 0 && (
+              <div className="inline-actions">
+                <span>{points}</span>
+                <button
+                  className="small-button"
+                  disabled={points < 3 || disabled}
+                  onClick={() => canvas.current?.finish()}
+                >
+                  <Check size={14} />
+                  {t('finish')}
+                </button>
+                <IconButton title={t('cancel')} onClick={() => canvas.current?.cancel()}>
+                  <X size={16} />
+                </IconButton>
+              </div>
+            )}
+            {selection && (
+              <IconButton title={t('selected')} onClick={removeRegion}>
+                <Trash2 size={17} />
+              </IconButton>
+            )}
+            <div className="spacer" />
+            {!geometryTool && (
+              <IconButton
+                title={t('properties')}
+                active={panel}
+                aria-expanded={panel}
+                aria-controls={panel ? propertiesId : undefined}
+                onClick={() => setPanel(!panel)}
+              >
+                <SlidersHorizontal size={18} />
+              </IconButton>
+            )}
+          </div>
+        )}
         <div className="canvas-wrap">
           <MapCanvas
             ref={canvas}
             doc={displayDoc}
             layer={layer}
-            tool={tool}
+            tool={readOnly ? 'hand' : tool}
             size={size}
             value={value}
             opacity={opacity}
@@ -667,9 +752,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             maskOpacity={opacities}
             angle={angle}
             rect={rect}
-            selection={selection}
-            disabled={disabled}
-            onStroke={(next, bounds) => onChange(next, { layer, bounds })}
+            selection={readOnly ? null : selection}
+            disabled={!editable}
+            onStroke={(next, bounds) => {
+              if (editable) onChange(next, { layer, bounds });
+            }}
             onShape={shape}
             onClick={click}
             onPick={(v) => {
@@ -690,7 +777,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             onZoom={setZoom}
             onPosition={setPosition}
           />
-          {linePending && (
+          {!readOnly && linePending && (
             <IconButton
               className="icon-button canvas-cancel"
               title={t('cancel')}
@@ -699,15 +786,15 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
               <X size={19} />
             </IconButton>
           )}
-          {hint && <div className="canvas-hint">{hint}</div>}
+          {!readOnly && hint && <div className="canvas-hint">{hint}</div>}
           <div className="zoom-control">
-            <IconButton title="−" onClick={() => canvas.current?.zoom(0.8)}>
+            <IconButton title={t('zoomOut')} onClick={() => canvas.current?.zoom(0.8)}>
               <Minus size={15} />
             </IconButton>
             <button onClick={() => canvas.current?.actual()} title={t('actual')}>
               {Math.round(zoom * 100)}%
             </button>
-            <IconButton title="+" onClick={() => canvas.current?.zoom(1.25)}>
+            <IconButton title={t('zoomIn')} onClick={() => canvas.current?.zoom(1.25)}>
               <Plus size={15} />
             </IconButton>
             <IconButton title={t('fit')} onClick={() => canvas.current?.fit()}>
@@ -725,11 +812,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         </footer>
       </main>
       {panel && (
-        <aside className="properties" aria-label={t('properties')}>
+        <aside className="properties" id={propertiesId} aria-label={t('properties')}>
           <div className="panel-title">
             <span>
-              {geometry
-                ? t(tool as 'crop' | 'rotate' | 'origin')
+              {geometryTool
+                ? t(geometryTool)
                 : layer !== 'map'
                   ? t(layer)
                   : t('properties')}
@@ -769,7 +856,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
                   }
                 />
               </label>
-              {layer === 'speed' && (
+              {layer === 'speed' && !readOnly && (
                 <label className="slider-field" data-tour="speed-value">
                   <span>
                     {t('speedValue')}
@@ -785,11 +872,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
                   />
                 </label>
               )}
-              <p className="muted">{t('polygonHint')}</p>
-              {Math.abs(meta.origin[2]) > 1e-8 && <p className="notice">{t('navHint')}</p>}
+              {Math.abs(displayMeta.origin[2]) > 1e-8 && <p className="notice">{t('navHint')}</p>}
             </section>
           )}
-          {tool === 'rotate' && (
+          {geometryTool === 'rotate' && (
             <section className="property-section">
               <label className="slider-field">
                 <span>
@@ -813,10 +899,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
               </div>
             </section>
           )}
-          {tool === 'crop' && (
+          {geometryTool === 'crop' && (
             <section className="property-section">
-              <p className="muted">{t('cropHint')}</p>
-              {rect && (
+              {rect ? (
                 <div className="field-grid">
                   {(['x', 'y', 'width', 'height'] as const).map((key) => (
                     <NumberField
@@ -831,13 +916,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
                     />
                   ))}
                 </div>
+              ) : (
+                <p className="muted">{t('cropHint')}</p>
               )}
             </section>
           )}
           <section className="property-section" data-tour="metadata">
             <NumberField
               label={`${t('resolution')} (m/px)`}
-              value={meta.resolution}
+              value={displayMeta.resolution}
+              readOnly={readOnly}
               min={0.000001}
               onChange={(v) => setMeta({ ...meta, resolution: v })}
             />
@@ -846,7 +934,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
                 <NumberField
                   key={i}
                   label={`${i === 0 ? 'X' : 'Y'} (m)`}
-                  value={meta.origin[i]}
+                  value={displayMeta.origin[i]}
+                  readOnly={readOnly}
                   onChange={(v) => {
                     const origin = [...meta.origin] as Meta['origin'];
                     origin[i] = v;
@@ -857,7 +946,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             </div>
             <NumberField
               label="Yaw (°)"
-              value={(meta.origin[2] * 180) / Math.PI}
+              value={(displayMeta.origin[2] * 180) / Math.PI}
+              readOnly={readOnly}
               onChange={(v) =>
                 setMeta({
                   ...meta,
@@ -866,7 +956,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
               }
             />
           </section>
-          {draft && (
+          {!readOnly && draft && (
             <div className="panel-actions">
               <button className="primary" disabled={disabled} onClick={() => void apply()}>
                 <Check size={16} />
@@ -884,18 +974,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
             </summary>
             <NumberField
               label="free_thresh"
-              value={meta.free_thresh}
+              value={displayMeta.free_thresh}
+              readOnly={readOnly}
               onChange={(v) => setMeta({ ...meta, free_thresh: v })}
             />
             <NumberField
               label="occupied_thresh"
-              value={meta.occupied_thresh}
+              value={displayMeta.occupied_thresh}
+              readOnly={readOnly}
               onChange={(v) => setMeta({ ...meta, occupied_thresh: v })}
             />
             <label className="check-row">
               <input
                 type="checkbox"
-                checked={meta.negate === 1}
+                checked={displayMeta.negate === 1}
+                disabled={readOnly}
                 onChange={(e) => setMeta({ ...meta, negate: e.target.checked ? 1 : 0 })}
               />
               negate

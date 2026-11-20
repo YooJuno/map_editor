@@ -12,11 +12,17 @@ vi.mock('../src/MapCanvas', () => ({
       onShape: (p: Point[]) => void;
       onClick: (p: Point) => void;
       onRect: (r: unknown) => void;
+      onZoom: (zoom: number) => void;
+      tool: string;
+      disabled: boolean;
     },
     ref,
   ) {
     useImperativeHandle(ref, () => ({
       cancel: () => props.onPoints(0),
+      fit: () => props.onZoom(0.5),
+      actual: () => props.onZoom(1),
+      zoom: (factor: number) => props.onZoom(factor),
       finish: () =>
         props.onShape([
           { x: 0, y: 0 },
@@ -26,7 +32,7 @@ vi.mock('../src/MapCanvas', () => ({
         ]),
     }));
     return (
-      <div data-testid="canvas">
+      <div data-testid="canvas" data-tool={props.tool} data-disabled={props.disabled}>
         <button onClick={() => props.onPoints(4)}>place four points</button>
         <button onClick={() => props.onClick({ x: 1, y: 1 })}>pick region</button>
         <button onClick={() => props.onRect({ x: 0, y: 0, width: 2, height: 2 })}>crop box</button>
@@ -45,27 +51,29 @@ const make = (): MapDoc => ({
   pixels: new Uint8Array(12).fill(205),
   meta: defaults(),
 });
-function setup(disabled = false) {
+function setup(disabled = false, readOnly = false) {
   const onMapInfo = vi.fn(),
     onChange = vi.fn(),
+    onUndo = vi.fn(),
+    onDraft = vi.fn(),
     ref = createRef<EditorHandle>();
-  const result = render(
-    <Editor
-      ref={ref}
-      doc={make()}
-      t={t}
-      disabled={disabled}
-      onMapInfo={onMapInfo}
-      undoCount={0}
-      redoCount={0}
-      onUndo={vi.fn()}
-      onRedo={vi.fn()}
-      onChange={onChange}
-      onDraft={vi.fn()}
-      run={async (task) => task()}
-    />,
-  );
-  return { ...result, onChange, onMapInfo, ref };
+  const props = {
+    ref,
+    doc: make(),
+    t,
+    disabled,
+    onMapInfo,
+    undoCount: 0,
+    redoCount: 0,
+    onUndo,
+    onRedo: vi.fn(),
+    onChange,
+    onDraft,
+    run: async (task: () => Promise<void>) => task(),
+  };
+  const result = render(<Editor {...props} readOnly={readOnly} />);
+  const setReadOnly = (next: boolean) => result.rerender(<Editor {...props} readOnly={next} />);
+  return { ...result, onChange, onMapInfo, onUndo, onDraft, ref, setReadOnly };
 }
 beforeEach(cleanup);
 describe('editor controls', () => {
@@ -91,6 +99,19 @@ describe('editor controls', () => {
     expect(screen.getByRole('slider', { name: '각도' })).toBeTruthy();
     expect(screen.getByRole('spinbutton', { name: '°' })).toBeTruthy();
   });
+  it('offers contextual geometry settings and actions with the desktop panel closed', () => {
+    setup();
+    fireEvent.click(screen.getByRole('button', { name: t('properties') }));
+    fireEvent.click(screen.getByRole('button', { name: t('crop'), exact: true }));
+    const settings = screen.getByRole('button', { name: `${t('crop')} · ${t('properties')}` });
+    expect(settings.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(screen.getByText('crop box'));
+    expect(screen.getByRole('button', { name: t('apply') })).toBeTruthy();
+    fireEvent.click(settings);
+    expect(screen.getByRole('spinbutton', { name: 'W (px)' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: t('cancel') }));
+    expect(screen.queryByRole('button', { name: t('apply') })).toBeNull();
+  });
   it('finishes a four-point polygon with an explicit button', async () => {
     setup();
     fireEvent.click(screen.getByRole('button', { name: '다각형' }));
@@ -111,6 +132,48 @@ describe('editor controls', () => {
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
+  });
+  it('enables navigation and layer inspection in view-only mode without editable controls', () => {
+    const { onChange, onMapInfo, onUndo } = setup(false, true);
+    const canvas = screen.getByTestId('canvas');
+    expect(canvas.getAttribute('data-tool')).toBe('hand');
+    expect(canvas.getAttribute('data-disabled')).toBe('true');
+    expect(screen.queryByRole('button', { name: t('pen') })).toBeNull();
+    expect(screen.queryByRole('button', { name: t('rotate') })).toBeNull();
+    fireEvent.keyDown(canvas, { key: 'f' });
+    expect(screen.getByRole('button', { name: '50%' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: t('zoomIn') }));
+    expect(screen.getByRole('button', { name: '125%' })).toBeTruthy();
+    fireEvent.keyDown(canvas, { key: '0' });
+    expect(screen.getByRole('button', { name: '100%' })).toBeTruthy();
+    fireEvent.keyDown(canvas, { key: 'z', ctrlKey: true });
+    expect(onUndo).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: t('speed') }));
+    fireEvent.click(screen.getByRole('checkbox', { name: t('masked') }));
+    fireEvent.change(screen.getByRole('slider', { name: t('opacity') }), { target: { value: 40 } });
+    expect(screen.queryByRole('slider', { name: t('speedValue') })).toBeNull();
+    fireEvent.click(screen.getByText('YAML', { selector: 'summary' }));
+    expect(screen.getByRole<HTMLInputElement>('spinbutton', { name: 'free_thresh' }).readOnly).toBe(
+      true,
+    );
+    fireEvent.click(screen.getByRole('button', { name: t('mapInfo') }));
+    expect(onMapInfo).toHaveBeenCalledTimes(1);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+  it('keeps the pending numeric draft exportable after entering view-only mode', async () => {
+    const { onDraft, onChange, ref, setReadOnly } = setup();
+    const x = () => screen.getByRole<HTMLInputElement>('spinbutton', { name: 'X (m)' });
+    fireEvent.change(x(), { target: { value: '-12.5' } });
+    fireEvent.blur(x());
+    expect(onDraft).toHaveBeenLastCalledWith(true);
+    setReadOnly(true);
+    fireEvent.click(screen.getByRole('button', { name: t('keepout') }));
+    expect(x().readOnly).toBe(true);
+    expect(x().value).toBe('0');
+    expect((await ref.current!.prepare()).meta.origin[0]).toBe(-12.5);
+    expect(onChange).not.toHaveBeenCalled();
+    setReadOnly(false);
+    expect(x().value).toBe('-12.5');
   });
   it('applies numeric origin changes to the saved metadata', async () => {
     const { ref, onChange } = setup();

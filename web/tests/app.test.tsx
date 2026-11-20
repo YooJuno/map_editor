@@ -117,7 +117,9 @@ vi.mock('../src/Editor', async (importOriginal) => {
     ...original,
     Editor: forwardRef(function FakeEditor(props: any, ref) {
       useImperativeHandle(ref, () => ({ prepare: async () => props.doc }));
-      return <div data-testid="editor" data-disabled={props.disabled} />;
+      return (
+        <div data-testid="editor" data-disabled={props.disabled} data-read-only={props.readOnly} />
+      );
     }),
   };
 });
@@ -281,7 +283,10 @@ describe('library and editor integration', () => {
     fireEvent.click(screen.getByLabelText('More'));
     expect(screen.queryByRole('button', { name: '휴지통으로 이동' })).toBeNull();
     await open();
-    expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('true');
+    expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('false');
+    expect(screen.getByTestId('editor').getAttribute('data-read-only')).toBe('true');
+    expect(screen.getByRole('status').textContent).toBe('보기 전용');
+    expect(screen.getByText('Bob · 편집 중')).toBeTruthy();
     expect((screen.getByRole('textbox', { name: '지도 이름' }) as HTMLInputElement).disabled).toBe(
       true,
     );
@@ -396,6 +401,7 @@ describe('library and editor integration', () => {
         'Latest saved map',
       );
       expect(screen.getByTestId('editor').getAttribute('data-disabled')).toBe('false');
+      expect(screen.getByTestId('editor').getAttribute('data-read-only')).toBe('false');
       expect(f.load).toHaveBeenCalledTimes(2);
     } finally {
       unmount();

@@ -9,6 +9,7 @@ import {
   LockKeyhole,
   Save,
   MoreHorizontal,
+  Pencil,
   Upload,
   X,
 } from 'lucide-react';
@@ -872,15 +873,20 @@ export default function App() {
       ) : current ? (
         <>
           {editingWorkspaceId && (
-            <div className="edit-lease-banner">
-              <LockKeyhole size={14} />
-              <span>
-                {leaseHeld
-                  ? t('editing')
-                  : holder
-                    ? `${holder.name} · ${t('editing')}`
-                    : t('viewOnly')}
+            <div className={`edit-lease-banner${leaseHeld ? ' is-editing' : ''}`}>
+              {leaseHeld ? (
+                <Pencil size={14} aria-hidden="true" />
+              ) : (
+                <LockKeyhole size={14} aria-hidden="true" />
+              )}
+              <span className="lease-state" role="status">
+                {t(leaseHeld ? 'editing' : 'viewOnly')}
               </span>
+              {!leaseHeld && holder && (
+                <span className="lease-holder" title={holder.name}>
+                  {holder.name} · {t('editing')}
+                </span>
+              )}
               {showingCountdown && (
                 <span className="lease-countdown" title={t('lockExpires')}>
                   {Math.ceil(remaining / 1000)} s
@@ -888,7 +894,7 @@ export default function App() {
               )}
               <div className="spacer" />
               <button
-                className="small-button"
+                className={!leaseHeld && !holder && online ? 'small-button primary' : 'small-button'}
                 disabled={busy || !online || (!leaseHeld && !!holder)}
                 onClick={leaseHeld ? finishEditing : editAgain}
               >
@@ -901,7 +907,8 @@ export default function App() {
             ref={editor}
             doc={current}
             t={t}
-            disabled={busy || readOnly}
+            disabled={busy}
+            readOnly={readOnly}
             undoCount={historyRef.current.undoCount}
             redoCount={historyRef.current.redoCount}
             onUndo={() => replay('undo')}

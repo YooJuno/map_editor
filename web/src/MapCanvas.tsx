@@ -12,6 +12,7 @@ import {
   type Point,
   type Rect,
 } from './map';
+import { joinRects, RasterCache } from './raster-cache';
 export type Tool =
   | 'pen'
   | 'line'
@@ -76,15 +77,28 @@ const rectOf = (a: Point, b: Point): Rect => ({
   width: Math.abs(a.x - b.x),
   height: Math.abs(a.y - b.y),
 });
-function joinRects(a: Rect | undefined, b: Rect): Rect {
-  if (!a) return b;
-  const x = Math.min(a.x, b.x),
-    y = Math.min(a.y, b.y);
+function visibleBounds(
+  camera: Camera,
+  width: number,
+  height: number,
+  doc: MapDoc,
+  angle: number,
+): Rect {
+  const halfWidth = width / (2 * camera.zoom),
+    halfHeight = height / (2 * camera.zoom),
+    centerX = doc.width / 2,
+    centerY = doc.height / 2,
+    x = halfWidth - camera.x / camera.zoom - centerX,
+    y = halfHeight - camera.y / camera.zoom - centerY,
+    cos = Math.cos(angle),
+    sin = Math.sin(angle),
+    extentX = halfWidth * Math.abs(cos) + halfHeight * Math.abs(sin),
+    extentY = halfWidth * Math.abs(sin) + halfHeight * Math.abs(cos);
   return {
-    x,
-    y,
-    width: Math.max(a.x + a.width, b.x + b.width) - x,
-    height: Math.max(a.y + a.height, b.y + b.height) - y,
+    x: centerX + x * cos + y * sin - extentX,
+    y: centerY - x * sin + y * cos - extentY,
+    width: 2 * extentX,
+    height: 2 * extentY,
   };
 }
 const clampRect = (r: Rect, d: MapDoc): Rect => {
@@ -145,12 +159,26 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
   );
   useEffect(() => {
     refresh.current();
-  }, [props]);
+  }, [
+    props.doc,
+    props.tool,
+    props.layer,
+    props.size,
+    props.opacity,
+    props.visible,
+    props.maskVisibility,
+    props.maskOpacity,
+    props.angle,
+    props.rect,
+    props.selection,
+    props.disabled,
+  ]);
   useEffect(() => {
     const canvas = element.current!,
-      ctx = canvas.getContext('2d', { alpha: false })!;
-    let width = 1,
-      height = 1,
+      ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    let width = 0,
+      height = 0,
       frame = 0,
       fitted = false,
       space = false,
@@ -168,12 +196,9 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     let pinch: { center: Point; distance: number } | null = null;
     let baseline: { meta: Meta; angle: number; rect: Rect | null } | null = null;
     const camera: Camera = { x: 0, y: 0, zoom: 1 };
-    const caches = new Map<
-      Layer,
-      { source: Uint8Array; canvas: HTMLCanvasElement; image: ImageData }
-    >();
+    const raster = new RasterCache();
     const request = () => {
-      if (!frame) frame = requestAnimationFrame(draw);
+      if (width > 0 && height > 0 && !frame) frame = requestAnimationFrame(draw);
     };
     refresh.current = () => {
       const p = latest.current;
@@ -189,56 +214,21 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         clear();
       else request();
     };
-    function cache(doc: MapDoc, layer: Layer, dirty?: Rect) {
-      const source = layerBytes(doc, layer);
-      if (!source) return null;
-      let item = caches.get(layer);
-      if (!item || item.canvas.width !== doc.width || item.canvas.height !== doc.height) {
-        const imageCanvas = document.createElement('canvas');
-        imageCanvas.width = doc.width;
-        imageCanvas.height = doc.height;
-        item = { source, canvas: imageCanvas, image: new ImageData(doc.width, doc.height) };
-        caches.set(layer, item);
-        dirty = { x: 0, y: 0, width: doc.width, height: doc.height };
-      } else if (item.source !== source && !dirty)
-        dirty = { x: 0, y: 0, width: doc.width, height: doc.height };
-      if (dirty && dirty.width > 0 && dirty.height > 0) {
-        const data = item.image.data;
-        for (let y = dirty.y; y < dirty.y + dirty.height; y++)
-          for (let x = dirty.x; x < dirty.x + dirty.width; x++) {
-            const i = y * doc.width + x,
-              v = source[i],
-              p = i * 4;
-            if (layer === 'map') {
-              data[p] = data[p + 1] = data[p + 2] = v;
-              data[p + 3] = 255;
-            } else {
-              data[p] = layer === 'keepout' ? 213 : 114;
-              data[p + 1] = layer === 'keepout' ? 121 : 154;
-              data[p + 2] = layer === 'keepout' ? 114 : 201;
-              data[p + 3] = v === 0 ? 0 : v === 255 ? 65 : 210;
-            }
-          }
-        item.canvas
-          .getContext('2d')!
-          .putImageData(item.image, 0, 0, dirty.x, dirty.y, dirty.width, dirty.height);
-        item.source = source;
-      }
-      return item.canvas;
-    }
     const screenPoint = (e: PointerEvent | WheelEvent) => {
       const rect = canvas.getBoundingClientRect();
       return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     };
-    const imagePoint = (e: PointerEvent | WheelEvent): Point => {
-      const p = screenPoint(e);
-      return { x: (p.x - camera.x) / camera.zoom, y: (p.y - camera.y) / camera.zoom };
-    };
+    const imagePoint = (screen: Point): Point => ({
+      x: (screen.x - camera.x) / camera.zoom,
+      y: (screen.y - camera.y) / camera.zoom,
+    });
     const fit = () => {
+      if (!width || !height) return;
       const doc = latest.current.doc;
+      const margin = Math.min(90, width / 6, height / 6);
       camera.zoom = Math.max(
         0.005,
-        Math.min((width - 90) / doc.width, (height - 90) / doc.height, 8),
+        Math.min((width - margin) / doc.width, (height - margin) / doc.height, 8),
       );
       camera.x = (width - doc.width * camera.zoom) / 2;
       camera.y = (height - doc.height * camera.zoom) / 2;
@@ -254,7 +244,6 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       request();
     };
     const clear = () => {
-      if (drag?.scratch) caches.clear();
       drag = null;
       lineStart = null;
       lineDoc = null;
@@ -278,11 +267,14 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       }
     };
     api.current = { fit, zoom, actual: () => zoom(1 / camera.zoom), finish, cancel: clear };
-    function draw() {
+    const draw = () => {
       frame = 0;
       const p = latest.current,
         d = drag?.scratch || p.doc,
-        z = camera.zoom;
+        z = camera.zoom,
+        angle = p.tool === 'rotate' && p.angle ? (p.angle * Math.PI) / 180 : 0,
+        view = visibleBounds(camera, width, height, d, angle),
+        scale = z * devicePixelRatio;
       const light = document.documentElement.dataset.theme === 'light';
       ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
       ctx.fillStyle = light ? '#e5e7ea' : '#101215';
@@ -291,20 +283,17 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       ctx.translate(camera.x, camera.y);
       ctx.scale(z, z);
       ctx.imageSmoothingEnabled = false;
-      if (p.tool === 'rotate' && p.angle) {
+      if (angle) {
         ctx.translate(d.width / 2, d.height / 2);
-        ctx.rotate((p.angle * Math.PI) / 180);
+        ctx.rotate(angle);
         ctx.translate(-d.width / 2, -d.height / 2);
       }
-      const base = cache(d, 'map');
-      if (base) ctx.drawImage(base, 0, 0);
+      raster.draw(ctx, d, 'map', view, scale, !!angle);
       for (const layer of ['keepout', 'speed'] as const) {
-        if (!p.maskVisibility[layer]) continue;
-        const image = cache(d, layer);
-        if (image) {
+        if (p.maskVisibility[layer] && p.maskOpacity[layer] > 0) {
           ctx.globalAlpha = p.maskOpacity[layer];
-          ctx.drawImage(image, 0, 0);
-        }
+          raster.draw(ctx, d, layer, view, scale, !!angle);
+        } else raster.drop(layer);
       }
       ctx.globalAlpha = 1;
       ctx.strokeStyle = '#8da6cf';
@@ -433,13 +422,14 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       ctx.strokeStyle = '#8094ae';
       ctx.stroke();
       ctx.restore();
-    }
+    };
     const canPaint = () =>
       latest.current.layer === 'map' || (latest.current.visible && latest.current.opacity > 0);
     const paint = (target: Drag, to: Point, from = target.last) => {
       const p = latest.current,
         source = layerBytes(p.doc, p.layer);
       let pixels = target.scratch ? layerBytes(target.scratch, p.layer) : undefined;
+      const before = pixels ?? source;
       const bounds = paintStroke(p.doc.width, p.doc.height, from, to, p.size, (row, start, end) => {
         const left = row * p.doc.width + start,
           right = row * p.doc.width + end;
@@ -454,9 +444,9 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         }
         pixels.fill(p.value, left, right);
       });
-      if (target.scratch && bounds) {
+      if (pixels && bounds) {
         target.bounds = joinRects(target.bounds, bounds);
-        cache(target.scratch, p.layer, bounds);
+        raster.patch(p.layer, before, pixels, bounds);
       }
     };
     const down = (e: PointerEvent, capture = true) => {
@@ -464,8 +454,8 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       if (e.button !== 0 && e.button !== 1) return;
       canvas.focus({ preventScroll: true });
       if (p.disabled && e.button !== 1 && !space && p.tool !== 'hand') return;
-      const at = imagePoint(e),
-        screen = screenPoint(e);
+      const screen = screenPoint(e),
+        at = imagePoint(screen);
       hover = at;
       if (capture) canvas.setPointerCapture(e.pointerId);
       if (e.button === 1 || space || p.tool === 'hand')
@@ -559,15 +549,9 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       }
       request();
     };
-    const move = (e: PointerEvent) => {
+    const move = (e: PointerEvent, screen = screenPoint(e)) => {
       const p = latest.current,
-        at = imagePoint(e),
-        screen = screenPoint(e);
-      hover = at;
-      if (performance.now() - positionAt > 80) {
-        p.onPosition(at);
-        positionAt = performance.now();
-      }
+        at = imagePoint(screen);
       if (drag) {
         if (drag.mode === 'pan') {
           camera.x += screen.x - drag.screen.x;
@@ -620,9 +604,14 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         drag.last = at;
       }
       // The cursor's image coordinate changes when the viewport is panned.
-      hover = imagePoint(e);
+      hover = drag?.mode === 'pan' ? imagePoint(screen) : at;
+      const now = performance.now();
+      if (now - positionAt > 80) {
+        p.onPosition(hover);
+        positionAt = now;
+      }
       const rotationHover = p.tool === 'origin' && originRotationHit(at, p.doc, camera.zoom);
-      canvas.style.cursor =
+      const cursor =
         drag?.mode === 'pan' || drag?.mode === 'axis'
           ? 'grabbing'
           : p.tool === 'hand' || rotationHover
@@ -632,8 +621,13 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
               : p.tool === 'origin'
                 ? 'move'
                 : 'crosshair';
-      request();
+      if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
+      if (drag || showsHover()) request();
     };
+    const showsHover = () =>
+      lineStart !== null ||
+      points.length > 0 ||
+      (latest.current.tool === 'pen' && !latest.current.disabled);
     const up = (e: PointerEvent) => {
       if (!drag) {
         if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
@@ -644,9 +638,9 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       const p = latest.current,
         finished = drag!;
       drag = null;
-      if (p.disabled) caches.clear();
-      else if (finished.scratch && finished.bounds) p.onStroke(finished.scratch, finished.bounds);
-      else if (finished.mode === 'rect') {
+      if (!p.disabled && finished.scratch && finished.bounds)
+        p.onStroke(finished.scratch, finished.bounds);
+      else if (!p.disabled && finished.mode === 'rect') {
         const r = pixelRect(finished.start, finished.last, p.doc.width, p.doc.height);
         if (r)
           p.onShape([
@@ -669,7 +663,6 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       };
     };
     const abortDrag = () => {
-      if (drag?.scratch) caches.clear();
       if (
         baseline &&
         drag &&
@@ -705,7 +698,8 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       e.preventDefault();
       canvas.focus({ preventScroll: true });
       canvas.setPointerCapture(e.pointerId);
-      touches.set(e.pointerId, screenPoint(e));
+      const screen = screenPoint(e);
+      touches.set(e.pointerId, screen);
       if (touches.size === 1) {
         pendingTouch = e;
         touchStarted = touchBlocked = false;
@@ -725,7 +719,8 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       }
       if (!touches.has(e.pointerId)) return;
       e.preventDefault();
-      touches.set(e.pointerId, screenPoint(e));
+      const screen = screenPoint(e);
+      touches.set(e.pointerId, screen);
       if (touches.size >= 2 && pinch) {
         const next = pinchState(),
           oldZoom = camera.zoom;
@@ -742,20 +737,19 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       }
       if (touchBlocked || !pendingTouch) return;
       if (!touchStarted) {
-        const start = screenPoint(pendingTouch),
-          at = screenPoint(e);
-        if (Math.hypot(at.x - start.x, at.y - start.y) < 6) return;
+        const start = screenPoint(pendingTouch);
+        if (Math.hypot(screen.x - start.x, screen.y - start.y) < 6) return;
         touchStarted = true;
         const p = latest.current;
         if (
           p.disabled ||
           ['line', 'polygon', 'fill', 'picker', 'select', 'hand'].includes(p.tool)
         ) {
-          const image = imagePoint(pendingTouch);
+          const image = imagePoint(start);
           drag = { start: image, last: image, screen: start, mode: 'pan' };
         } else down(pendingTouch, false);
       }
-      move(e);
+      move(e, screen);
     };
     const pointerUp = (e: PointerEvent) => {
       if (e.pointerType !== 'touch') {
@@ -779,8 +773,9 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     };
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
-      zoom(Math.exp(-e.deltaY * 0.0015), screenPoint(e));
-      hover = imagePoint(e);
+      const screen = screenPoint(e);
+      zoom(Math.exp(-e.deltaY * 0.0015), screen);
+      hover = imagePoint(screen);
     };
     const keydown = (e: KeyboardEvent) => {
       if (
@@ -826,7 +821,7 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     const leave = () => {
       hover = null;
       latest.current.onPosition(null);
-      request();
+      if (showsHover()) request();
     };
     const cancel = () => {
       abortDrag();
@@ -837,16 +832,27 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     };
     const observer = new ResizeObserver((entries) => {
       const box = entries[0].contentRect;
+      if (fitted) {
+        camera.x += (box.width - width) / 2;
+        camera.y += (box.height - height) / 2;
+      }
       width = box.width;
       height = box.height;
-      canvas.width = Math.round(width * devicePixelRatio);
-      canvas.height = Math.round(height * devicePixelRatio);
-      if (!fitted) {
+      const pixelsWide = Math.round(width * devicePixelRatio);
+      const pixelsHigh = Math.round(height * devicePixelRatio);
+      if (canvas.width !== pixelsWide) canvas.width = pixelsWide;
+      if (canvas.height !== pixelsHigh) canvas.height = pixelsHigh;
+      if (!fitted && width > 0 && height > 0) {
         fit();
         fitted = true;
       } else request();
     });
     observer.observe(canvas);
+    const themeObserver = new MutationObserver(request);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
     canvas.addEventListener('pointerdown', pointerDown);
     canvas.addEventListener('pointermove', pointerMove);
     canvas.addEventListener('pointerup', pointerUp);
@@ -859,6 +865,7 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     canvas.addEventListener('blur', blur);
     return () => {
       observer.disconnect();
+      themeObserver.disconnect();
       cancelAnimationFrame(frame);
       canvas.removeEventListener('pointerdown', pointerDown);
       canvas.removeEventListener('pointermove', pointerMove);
@@ -870,7 +877,7 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
       canvas.removeEventListener('keydown', keydown);
       window.removeEventListener('keyup', keyup);
       canvas.removeEventListener('blur', blur);
-      caches.clear();
+      raster.clear();
     };
   }, []);
   useEffect(() => {

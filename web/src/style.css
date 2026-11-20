@@ -739,17 +739,6 @@ summary::-webkit-details-marker {
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
 }
-.layer-label {
-  color: var(--muted);
-  font-size: 11px;
-  margin-right: 9px;
-}
-.layer-label.keepout {
-  color: #c58e88;
-}
-.layer-label.speed {
-  color: #89a6c9;
-}
 .swatches {
   display: flex;
   align-items: center;
@@ -828,6 +817,10 @@ summary::-webkit-details-marker {
   height: 100%;
   touch-action: none;
   outline: none;
+}
+.map-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .canvas-hint {
   position: absolute;
@@ -1246,9 +1239,6 @@ details[open] > summary > svg {
     gap: 7px;
     padding: 7px 10px;
   }
-  .layer-label {
-    margin-right: 3px;
-  }
 }
 @media (max-width: 570px) {
   .app-header {
@@ -1292,9 +1282,6 @@ details[open] > summary > svg {
   .options-bar {
     flex-wrap: wrap;
     min-height: 49px;
-  }
-  .options-bar .layer-label {
-    display: none;
   }
   .swatches {
     gap: 5px;
@@ -1673,7 +1660,22 @@ details[open] > summary > svg {
   color: var(--accent);
   font-size: 11px;
 }
-.edit-lease-banner .small-button {
+.edit-lease-banner.is-editing {
+  color: var(--muted);
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.edit-lease-banner > svg,
+.edit-lease-banner .lease-state {
+  flex-shrink: 0;
+}
+.edit-lease-banner .lease-holder {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.edit-lease-banner .small-button:not(.primary) {
   background: transparent;
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent);
@@ -2017,7 +2019,29 @@ button.desktop-link {
 }
 .geometry-actions {
   display: flex;
+  align-items: center;
   gap: 4px;
+}
+.geometry-settings {
+  min-height: 32px;
+  padding: 6px 10px;
+  gap: 8px;
+  color: var(--muted);
+  background: transparent;
+}
+.geometry-settings[aria-expanded='true'] {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.geometry-settings span {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.viewer-properties {
+  min-height: 42px;
+}
+.editor-view-only .map-canvas {
+  cursor: grab;
 }
 .space-switcher {
   display: none;
@@ -2239,6 +2263,12 @@ button.desktop-link {
     grid-template-rows: auto minmax(0, 1fr) auto;
     min-height: 0;
   }
+  .editor-view-only {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .editor-view-only .properties {
+    bottom: max(8px, env(safe-area-inset-bottom));
+  }
   .workspace-rail {
     grid-row: 1;
     flex-direction: row;
@@ -2251,12 +2281,18 @@ button.desktop-link {
     overflow-x: auto;
   }
   .workspace-rail .rail-item {
-    flex: 1 0 48px;
+    flex: 1 1 44px;
     width: auto;
+    min-width: 44px;
     min-height: 52px;
     padding: 5px 2px;
     gap: 4px;
     font-size: 10px;
+  }
+  .workspace-rail .viewer-properties {
+    flex: 0 0 44px;
+    align-self: center;
+    min-height: 44px;
   }
   .workspace-rail .rail-divider,
   .tool-rail .rail-divider {
@@ -2296,8 +2332,8 @@ button.desktop-link {
     position: relative;
     z-index: 5;
   }
-  .options-bar .layer-label {
-    display: none;
+  .options-bar .geometry-settings {
+    min-height: 44px;
   }
   .options-bar > .small-button,
   .options-bar > .text-button {
@@ -2423,7 +2459,7 @@ button.desktop-link {
   .canvas-hint {
     top: auto;
     bottom: 66px;
-    width: auto;
+    width: max-content;
     max-width: calc(100% - 32px);
     font-size: 11px;
     padding: 7px 10px;
