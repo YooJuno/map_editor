@@ -160,6 +160,24 @@ function setup(layer: Layer = 'map', width = 64, height = 48) {
   return { ...result, props, doc, ref, canvas, pointer, click, pixel };
 }
 
+describe('custom area input', () => {
+  it('ignores canvas-margin clicks and finishes a polygon on the map', () => {
+    const { props, ref, pixel, rerender } = setup();
+    rerender(<MapCanvas {...props} tool="polygon" drawingZones ref={ref} />);
+    pixel(-4, 5);
+    pixel(7, 5);
+    pixel(20, 5);
+    pixel(20, 20);
+    act(() => ref.current?.finish());
+    expect(props.onShape).toHaveBeenCalledWith([
+      { x: 7, y: 5 },
+      { x: 20, y: 5 },
+      { x: 20, y: 20 },
+    ]);
+    expect(props.onStroke).not.toHaveBeenCalled();
+  });
+});
+
 describe('raster rendering', () => {
   it('renders a large overview with one small staging buffer and reuses visible tiles when panning', () => {
     const { props, pointer, rerender, ref } = setup('map', 8192, 1024);

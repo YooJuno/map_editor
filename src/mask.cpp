@@ -33,6 +33,7 @@ MapIO::Map create(const MapIO::Map &reference, Kind kind) {
     if (mask.image.isNull()) fail(I18n::text("마스크 메모리를 할당할 수 없습니다."));
     mask.image.fill(0);
     mask.meta = reference.meta;
+    mask.meta.zones.clear();
     mask.meta.mode = "raw";
     mask.meta.negate = 0;
     mask.extra = YAML::Node(YAML::NodeType::Map);

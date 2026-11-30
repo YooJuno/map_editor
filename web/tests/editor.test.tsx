@@ -51,7 +51,7 @@ const make = (): MapDoc => ({
   pixels: new Uint8Array(12).fill(205),
   meta: defaults(),
 });
-function setup(disabled = false, readOnly = false) {
+function setup(disabled = false, readOnly = false, doc = make()) {
   const onMapInfo = vi.fn(),
     onChange = vi.fn(),
     onUndo = vi.fn(),
@@ -59,7 +59,7 @@ function setup(disabled = false, readOnly = false) {
     ref = createRef<EditorHandle>();
   const props = {
     ref,
-    doc: make(),
+    doc,
     t,
     disabled,
     onMapInfo,
@@ -72,8 +72,15 @@ function setup(disabled = false, readOnly = false) {
     run: async (task: () => Promise<void>) => task(),
   };
   const result = render(<Editor {...props} readOnly={readOnly} />);
-  const setReadOnly = (next: boolean) => result.rerender(<Editor {...props} readOnly={next} />);
-  return { ...result, onChange, onMapInfo, onUndo, onDraft, ref, setReadOnly };
+  const setReadOnly = (next: boolean) => {
+    readOnly = next;
+    result.rerender(<Editor {...props} readOnly={readOnly} />);
+  };
+  const setDoc = (next: MapDoc) => {
+    props.doc = next;
+    result.rerender(<Editor {...props} readOnly={readOnly} />);
+  };
+  return { ...result, onChange, onMapInfo, onUndo, onDraft, ref, setReadOnly, setDoc };
 }
 beforeEach(cleanup);
 describe('editor controls', () => {
@@ -271,4 +278,110 @@ it('offers Apply and Cancel for a touch crop without requiring the properties sh
   expect(screen.queryByRole('complementary', { name: t('properties') })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '취소' }));
   expect(screen.queryByRole('button', { name: '적용' })).toBeNull();
+});
+
+describe('custom areas', () => {
+  it('adds multiple vector areas without painting pixels, renames and deletes individually', () => {
+    const doc = make();
+    const { onChange, setDoc } = setup(false, false, doc);
+    const commit = () => setDoc(onChange.mock.lastCall![0]);
+    const button = (name: string) => screen.getByRole('button', { name, exact: true });
+    fireEvent.click(button(t('zones')));
+    expect(onChange).not.toHaveBeenCalled();
+
+    for (let count = 1; count <= 2; count++) {
+      fireEvent.click(button(t('zoneAdd')));
+      fireEvent.click(screen.getByText('place four points'));
+      fireEvent.click(button(t('finish')));
+      const changed = onChange.mock.lastCall![0];
+      expect(changed.pixels).toBe(doc.pixels);
+      expect(changed.keepout).toBeUndefined();
+      expect(changed.speed).toBeUndefined();
+      expect(changed.meta.map_editor_zones.zones).toHaveLength(count);
+      commit();
+    }
+
+    fireEvent.click(button('영역 1'));
+    fireEvent.click(button(t('rename')));
+    const field = screen.getByRole('textbox', { name: t('zoneName') });
+    fireEvent.change(field, { target: { value: '충전 구역' } });
+    fireEvent.blur(field, { relatedTarget: button(t('fit')) });
+    commit();
+    expect(button('충전 구역').getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(button('영역 2'));
+    fireEvent.click(button(t('zoneDelete')));
+    commit();
+    expect(button('충전 구역')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '영역 2' })).toBeNull();
+    expect(onChange.mock.lastCall![0].meta.map_editor_zones.zones).toHaveLength(1);
+  });
+
+  it('includes a valid in-focus rename when an editor save is prepared', async () => {
+    const doc = make();
+    doc.meta.map_editor_zones = {
+      version: 1,
+      zones: [{ id: 'area', name: 'Old name', points: [[0, 0], [2, 1], [0, 2]] }],
+    };
+    const { onChange, ref, onDraft } = setup(false, false, doc);
+    for (const name of [t('zones'), 'Old name', t('rename')])
+      fireEvent.click(screen.getByRole('button', { name, exact: true }));
+    const input = screen.getByRole('textbox', { name: t('zoneName') });
+    fireEvent.change(input, { target: { value: '  새 이름  ' } });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onDraft).toHaveBeenLastCalledWith(true);
+    let saved: MapDoc | undefined;
+    await act(async () => { saved = await ref.current!.prepare(); });
+    expect(saved?.meta.map_editor_zones?.zones[0].name).toBe('새 이름');
+    expect(onChange).toHaveBeenCalledWith(saved);
+  });
+
+  it('deletes by keyboard only while selecting on the canvas or area list', () => {
+    const doc = make();
+    doc.meta.map_editor_zones = {
+      version: 1,
+      zones: [{ id: 'area', name: '충전 구역', points: [[0, 0], [2, 1], [0, 2]] }],
+    };
+    const { onChange } = setup(false, false, doc);
+    const button = (name: string) => screen.getByRole('button', { name, exact: true });
+    fireEvent.click(button(t('zones')));
+    fireEvent.click(button('충전 구역'));
+    fireEvent.keyDown(document.body, { key: 'Delete' });
+    fireEvent.click(button(t('zoneAdd')));
+    fireEvent.keyDown(button('충전 구역'), { key: 'Backspace' });
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.click(button(t('select')));
+    fireEvent.keyDown(button('충전 구역'), { key: 'Delete' });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.lastCall![0].meta.map_editor_zones).toBeUndefined();
+  });
+
+  it('lets a read-only user inspect the area list without editing', () => {
+    const doc = make();
+    doc.meta.map_editor_zones = {
+      version: 1,
+      zones: [{ id: 'area', name: '충전 구역', points: [[0, 0], [2, 1], [0, 2]] }],
+    };
+    const { onChange } = setup(false, true, doc);
+    for (const name of [t('zones'), '충전 구역'])
+      fireEvent.click(screen.getByRole('button', { name, exact: true }));
+    expect(screen.getByRole('complementary', { name: t('zoneList') })).toBeTruthy();
+    for (const name of [t('zoneAdd'), t('rename'), t('zoneDelete')])
+      expect(screen.queryByRole('button', { name, exact: true })).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('closes the area list while placing polygon vertices on touch layouts', () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    setup();
+    for (const name of [t('zones'), t('zoneList'), t('zoneAdd')])
+      fireEvent.click(screen.getByRole('button', { name, exact: true }));
+    expect(screen.getByTestId('canvas').getAttribute('data-tool')).toBe('polygon');
+    expect(screen.queryByRole('complementary', { name: t('zoneList') })).toBeNull();
+  });
 });

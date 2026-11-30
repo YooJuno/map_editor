@@ -141,6 +141,50 @@ describe('PGM / YAML', () => {
     expect(unpack(pack(imported)).info).toEqual(info);
     expect(crop(imported, { x: 0, y: 0, width: 2, height: 2 }).info).toEqual(info);
   });
+  it('keeps named areas in the base YAML across loose files and ZIPs', () => {
+    const source = map();
+    source.meta.map_editor_zones = {
+      version: 1,
+      zones: [
+        { id: 'area_1', name: '123', points: [[0, 0], [3, 0.5], [1, 2]] },
+        { id: 'area_2', name: '대기 구역', points: [[1, 1], [2, 1], [2, 3]] },
+      ],
+    };
+
+    const files = exportFiles(source);
+    for (const suffix of ['keepout', 'speed'])
+      expect(readYaml(files[`Test map_${suffix}.yaml`], true).map_editor_zones).toBeUndefined();
+
+    const imported = importFiles(Object.entries(files).map(([name, bytes]) => ({ name, bytes })));
+    const unpacked = unpack(pack(source));
+    for (const reopened of [imported, unpacked]) {
+      expect(reopened.meta.map_editor_zones).toEqual(source.meta.map_editor_zones);
+      expect(reopened.pixels).toEqual(source.pixels);
+      expect(reopened.keepout).toEqual(source.keepout);
+      expect(reopened.speed).toEqual(source.speed);
+    }
+    source.meta.map_editor_zones.zones = [];
+    expect(readYaml(exportFiles(source)['Test map.yaml']).map_editor_zones).toBeUndefined();
+  });
+  it.each([
+    '{version: 2, zones: []}',
+    '{version: 1, zones: [{id: "area", name: true, points: [[0, 0], [2, 0], [1, 1]]}]}',
+    '{version: 1, zones: [{id: "area", name: "  ", points: [[0, 0], [2, 0], [1, 1]]}]}',
+    '{version: 1, zones: [{id: "area", name: "Inside", points: [[0, 0], [2, 0], [.inf, 1]]}]}',
+    '{version: 1, zones: [{id: "area", name: "Inside", points: [[0, 0], [2, 0]]}]}',
+    '{version: 1, zones: [{id: "a", name: "One", points: [[0, 0], [1, 0], [0, 1]]}, {id: "a", name: "Two", points: [[0, 0], [1, 0], [0, 1]]}]}',
+  ])('rejects an invalid area envelope: %s', (text) => {
+    expect(() => readYaml(strToU8(`map_editor_zones: ${text}`))).toThrow('커스텀 영역');
+  });
+  it('rejects an area edit that would make the saved YAML too large to reopen', () => {
+    const source = map();
+    source.meta.custom = 'x'.repeat(1024 * 1024 - 220);
+    source.meta.map_editor_zones = {
+      version: 1,
+      zones: [{ id: 'area', name: 'x'.repeat(80), points: [[0, 0], [2, 0], [1, 1]] }],
+    };
+    expect(() => pack(source)).toThrow('1 MiB');
+  });
   it('rejects a malformed metadata.json before opening the map', () => {
     const files = exportFiles(map());
     for (const invalid of ['[1, 2]', '{']) {
@@ -193,6 +237,27 @@ describe('geometry keeps all layers aligned in world coordinates', () => {
       expect(after.x).toBeCloseTo(before.x, 10);
       expect(after.y).toBeCloseTo(before.y, 10);
     }
+  });
+  it('keeps vector areas aligned with the raster during crop and rotation', () => {
+    const source = map();
+    const points: [number, number][] = [[0, 0], [3.5, 0.5], [2, 2]];
+    source.meta.map_editor_zones = {
+      version: 1,
+      zones: [{ id: 'area', name: 'Area', points }],
+    };
+    const cropped = crop(source, { x: 1, y: 1, width: 2, height: 2 });
+    expect(cropped.meta.map_editor_zones?.zones[0].points).toEqual([[-1, -1], [2.5, -0.5], [1, 1]]);
+
+    const turned = rotate(source, 137);
+    turned.meta.map_editor_zones!.zones[0].points.forEach(([x, y], index) => {
+      const [px, py] = points[index];
+      const before = worldAt({ x: px, y: py }, source);
+      const after = worldAt({ x, y }, turned);
+      expect(after.x).toBeCloseTo(before.x, 10);
+      expect(after.y).toBeCloseTo(before.y, 10);
+    });
+    expect(originAt({ x: 1, y: 1 }, source).map_editor_zones).toBe(source.meta.map_editor_zones);
+    expect(source.meta.map_editor_zones.zones[0].points).toBe(points);
   });
   it('origin placement makes the chosen point world (0,0)', () => {
     const d = map(),

@@ -5,6 +5,8 @@
 #include <QTransform>
 #include <QTimer>
 
+class QPainter;
+
 namespace Raster {
 void stroke(QImage &image, QPoint from, QPoint to, int diameter, int gray);
 void rectangle(QImage &image, QPoint from, QPoint to, int diameter, int gray, bool filled);
@@ -34,6 +36,9 @@ public:
     void setWorkQueue(WorkQueue *queue) { worker_ = queue; }
     void setEditLocked(bool locked) { editLocked_ = locked; }
     void setMaskLayers(Document *keepout, Document *speed);
+    void setCustomAreaMode(bool active);
+    void setSelectedArea(const QString &id);
+    static QColor areaColor(const QString &id);
     void setMaskOpacity(double opacity) { opacity = qBound(0., opacity, 1.); if (maskOpacity_ != opacity) { maskOpacity_ = opacity; if (!editableVisible()) clearRegionSelection(); update(); } }
     void setMaskVisible(bool keepout, bool speed) { if (showKeepout_ != keepout || showSpeed_ != speed) { showKeepout_ = keepout; showSpeed_ = speed; if (!editableVisible()) clearRegionSelection(); update(); } }
     void fit();
@@ -59,6 +64,9 @@ signals:
     void editingChanged();
     void regionSelectionChanged();
     void paintRequested();
+    void customAreaDrawn(const QPolygonF &polygon);
+    void customAreaSelected(const QString &id);
+    void customAreaDeleteRequested();
     void cropChanged(QRect area);
     void geometryApplyRequested();
     void previewCancelRequested();
@@ -90,6 +98,8 @@ private:
     void cancelStroke();
     void finishPolygon();
     void selectRegion(QPoint point);
+    void selectCustomArea(QPointF point);
+    void paintCustomAreas(QPainter &painter) const;
     bool prepareDraft();
     void restoreDraft();
     void updateShapePreview();
@@ -111,6 +121,8 @@ private:
     Document *keepout_ = nullptr, *speed_ = nullptr;
     double maskOpacity_ = .45;
     bool showKeepout_ = true, showSpeed_ = true;
+    bool customAreaMode_ = false;
+    QString selectedArea_;
     QPolygonF polygon_;
     QPointF polygonHover_;
     Tool tool_ = Pen;

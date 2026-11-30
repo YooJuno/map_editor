@@ -52,7 +52,8 @@ struct GeometryData {
     MapIO::Metadata oldMeta, newMeta;
 };
 GeometryData geometryData(const MapIO::Map &original, QImage result, const MapIO::Metadata &updated) {
-    const auto error = MapIO::validate(updated, updated.mode == "raw");
+    auto error = MapIO::validate(updated, updated.mode == "raw");
+    if (error.isEmpty()) error = MapIO::validateZones(updated.zones);
     if (!error.isEmpty()) throw std::runtime_error(error.toUtf8().constData());
     GeometryData data;
     data.beforeSize = original.image.size(); data.afterSize = result.size();
@@ -124,7 +125,8 @@ void Document::open(const QString &path) {
     replace(std::move(loadedMap), needsSave);
 }
 void Document::replace(MapIO::Map loadedMap, bool needsSave) {
-    const auto error = MapIO::validate(loadedMap.meta, allowRaw_);
+    auto error = MapIO::validate(loadedMap.meta, allowRaw_);
+    if (error.isEmpty()) error = MapIO::validateZones(loadedMap.meta.zones);
     if (!error.isEmpty()) throw std::runtime_error(error.toUtf8().constData());
     if (loadedMap.image.isNull() || loadedMap.image.format() != QImage::Format_Grayscale8)
         throw std::runtime_error(I18n::utf8("유효한 이미지가 없습니다."));
@@ -197,6 +199,10 @@ void Document::editImage(const QImage &after, const QString &label, const QRect 
 void Document::editMetadata(const MapIO::Metadata &meta) {
     auto error = MapIO::validate(meta, allowRaw_);
     if (!error.isEmpty()) throw std::runtime_error(error.toUtf8().constData());
+    if (meta.zones != map_.meta.zones) {
+        error = MapIO::validateZones(meta.zones);
+        if (!error.isEmpty()) throw std::runtime_error(error.toUtf8().constData());
+    }
     if (meta != map_.meta) push(new MetadataCommand(this, meta), 512);
 }
 void Document::rotateImage(double degrees) {
@@ -223,6 +229,8 @@ void Document::rotateImage(double degrees) {
         auto updated = original.meta;
         const auto origin = MapIO::pixelToWorld(inverse.map(QPointF(0, result.height())), image.height(), original.meta);
         updated.x = origin.x(); updated.y = origin.y(); updated.yaw += degrees * std::acos(-1.) / 180.;
+        for (auto &zone : updated.zones)
+            for (auto &point : zone.points) point = transform.map(point);
         return geometryData(original, std::move(result), updated);
     });
     auto *command = new RotateCommand(this, std::move(data), I18n::text("이미지 회전")); push(command, command->byteSize());
@@ -238,6 +246,8 @@ void Document::cropImage(const QRect &requested) {
         auto updated = original.meta;
         const auto origin = MapIO::pixelToWorld(QPointF(area.x(), area.y() + area.height()), original.image.height(), original.meta);
         updated.x = origin.x(); updated.y = origin.y();
+        for (auto &zone : updated.zones)
+            for (auto &point : zone.points) point -= QPointF(area.topLeft());
         return geometryData(original, std::move(result), updated);
     });
     auto *command = new RotateCommand(this, std::move(data), I18n::text("지도 자르기")); push(command, command->byteSize());

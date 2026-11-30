@@ -2751,3 +2751,74 @@ button.desktop-link {
     font-size: 16px;
   }
 }
+
+.zone-list {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  margin: 0;
+  list-style: none;
+}
+
+.zone-row,
+.zone-rename {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.zone-row-label,
+.zone-rename input {
+  flex: 1;
+  min-width: 0;
+}
+
+.zone-row-label {
+  justify-content: flex-start;
+  padding-inline: 9px;
+  background: transparent;
+  border-color: transparent;
+  text-align: left;
+}
+
+.zone-row-label.selected {
+  background: var(--accent-bg);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.zone-row-label > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zone-swatch {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  border-radius: 3px;
+}
+
+.zone-rename {
+  flex: 1;
+}
+
+@media (max-width: 380px) {
+  .workspace-rail {
+    gap: 0;
+    padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
+  }
+
+  .workspace-rail .rail-divider {
+    margin-inline: 0;
+  }
+
+  .workspace-rail .rail-item span {
+    max-width: 100%;
+    line-height: 1.1;
+    text-align: center;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+}

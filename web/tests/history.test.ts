@@ -62,6 +62,27 @@ describe('map undo history', () => {
     expect(history.dirty).toBe(false);
   });
 
+  it('undoes an area edit without touching raster layers', () => {
+    const history = new MapHistory(true);
+    const initial = makeMap(4, 4);
+    const withArea: MapDoc = {
+      ...initial,
+      meta: {
+        ...initial.meta,
+        map_editor_zones: {
+          version: 1,
+          zones: [{ id: 'area', name: 'Dock', points: [[0, 0], [2, 1], [0, 2]] }],
+        },
+      },
+    };
+    expect(history.record(initial, withArea)).toBe(true);
+    expect(history.dirty).toBe(true);
+    const restored = history.undo(withArea)!;
+    expect(restored.meta.map_editor_zones).toBeUndefined();
+    expect(restored.pixels).toBe(initial.pixels);
+    expect(history.redo(restored)).toEqual(withArea);
+  });
+
   it('keeps the newest edit with a small budget and removes redo only for a real edit', () => {
     const history = new MapHistory(true, 480);
     const initial = makeMap(4, 4);

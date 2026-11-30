@@ -1,9 +1,11 @@
 import { parse, stringify } from 'yaml';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { decodeMapInfo, encodeMapInfo, type MapInfo } from './map-info';
+import { transformZones, validateZones, type ZoneData } from './zones';
 
 export const MAX_PIXELS = 32 * 1024 * 1024;
 export const MAX_CLOUD_BYTES = 20 * 1024 * 1024;
+const maxYamlBytes = 1024 * 1024;
 export type Layer = 'map' | 'keepout' | 'speed';
 export type Point = { x: number; y: number };
 export type Rect = Point & { width: number; height: number };
@@ -14,6 +16,7 @@ export type Meta = {
   occupied_thresh: number;
   free_thresh: number;
   mode: string;
+  map_editor_zones?: ZoneData;
   [key: string]: unknown;
 };
 export type MapDoc = {
@@ -139,9 +142,13 @@ export function validateMeta(meta: Meta, mask = false) {
     throw Error('점유 임계값을 확인하세요.');
   if (meta.mode !== 'trinary' && !(mask && meta.mode === 'raw'))
     throw Error('지도는 trinary, 마스크는 raw 또는 trinary를 지원합니다.');
+  if (!mask && meta.map_editor_zones !== undefined) validateZones(meta.map_editor_zones);
+}
+function validateYamlSize(bytes: Uint8Array) {
+  if (bytes.length > maxYamlBytes) throw Error('YAML은 1 MiB 이하여야 합니다.');
 }
 export function readYaml(bytes: Uint8Array, mask = false): Meta {
-  if (bytes.length > 1024 * 1024) throw Error('YAML은 1 MiB 이하여야 합니다.');
+  validateYamlSize(bytes);
   const data = parse(strFromU8(bytes), { maxAliasCount: 0, uniqueKeys: true });
   if (!data || Array.isArray(data) || typeof data !== 'object')
     throw Error('YAML 형식이 올바르지 않습니다.');
@@ -155,20 +162,24 @@ export function unknownGray(meta: Meta) {
 }
 export function exportFiles(doc: MapDoc): Record<string, Uint8Array> {
   validateMeta(doc.meta);
+  const { map_editor_zones: zones, ...meta } = doc.meta;
   const stem = safeName(doc.name),
     files: Record<string, Uint8Array> = {};
   for (const layer of ['map', 'keepout', 'speed'] as const) {
     const bytes = layerBytes(doc, layer);
     if (!bytes) continue;
     const name = stem + (layer === 'map' ? '' : `_${layer}`);
-    files[`${name}.pgm`] = encodePgm(doc.width, doc.height, bytes);
-    files[`${name}.yaml`] = strToU8(
+    const yaml = strToU8(
       stringify({
-        ...doc.meta,
+        ...meta,
         image: `${name}.pgm`,
+        ...(layer === 'map' && zones?.zones.length ? { map_editor_zones: zones } : {}),
         ...(layer === 'map' ? {} : { mode: 'raw', negate: 0 }),
       }),
     );
+    validateYamlSize(yaml);
+    files[`${name}.pgm`] = encodePgm(doc.width, doc.height, bytes);
+    files[`${name}.yaml`] = yaml;
   }
   files['map-editor.json'] = strToU8(JSON.stringify({ version: 1, map: `${stem}.yaml` }));
   if (doc.info) files['metadata.json'] = encodeMapInfo(doc.info);
@@ -296,6 +307,8 @@ export function crop(doc: MapDoc, rect: Rect): MapDoc {
   const out = { ...doc, width, height },
     origin = worldAt({ x, y: y + height }, doc);
   out.meta = { ...doc.meta, origin: [origin.x, origin.y, doc.meta.origin[2]] };
+  if (doc.meta.map_editor_zones)
+    out.meta.map_editor_zones = transformZones(doc.meta.map_editor_zones, (px, py) => [px - x, py - y]);
   for (const layer of ['map', 'keepout', 'speed'] as const) {
     const source = layerBytes(doc, layer);
     if (!source) continue;
@@ -335,6 +348,11 @@ export function rotate(doc: MapDoc, degrees: number): MapDoc {
     height,
     meta: { ...doc.meta, origin: [origin.x, origin.y, doc.meta.origin[2] + a] },
   };
+  if (doc.meta.map_editor_zones)
+    out.meta.map_editor_zones = transformZones(doc.meta.map_editor_zones, (x, y) => [
+      c * x - s * y - minX,
+      s * x + c * y - minY,
+    ]);
   for (const layer of ['map', 'keepout', 'speed'] as const) {
     const source = layerBytes(doc, layer);
     if (!source) continue;

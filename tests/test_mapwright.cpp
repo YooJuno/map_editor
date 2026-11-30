@@ -3,6 +3,8 @@
 #include <QDoubleSpinBox>
 #include <QDir>
 #include <QFile>
+#include <QInputDialog>
+#include <QListWidget>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QAction>
@@ -10,7 +12,9 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <cmath>
+#include <limits>
 
 class MapwrightTest : public QObject {
     Q_OBJECT
@@ -96,6 +100,59 @@ private slots:
         root["resolution"] = -.1; YAML::Emitter e3; e3 << root; write(saved.yamlPath, e3.c_str());
         QVERIFY(throws([&] { MapIO::load(saved.yamlPath); }));
     }
+    void customAreaYamlRoundTripAndLimits() {
+        QTemporaryDir dir; auto original = map();
+        original.meta.zones = {
+            {QStringLiteral("007"), QStringLiteral("true"), {{1.25, 2}, {7, 2}, {6, 7}}},
+            {QStringLiteral("dock"), QString::fromUtf8("충전소"), {{-2, 1}, {5, 1}, {4, 10}}}
+        };
+        const auto saved = MapIO::savePair(original, dir.filePath("areas.yaml"));
+        QCOMPARE(MapIO::load(saved.yamlPath).meta.zones, original.meta.zones);
+        QCOMPARE(MapIO::load(saved.yamlPath).image, original.image);
+        const auto data = YAML::Load(read(saved.yamlPath).toStdString())["map_editor_zones"];
+        QCOMPARE(data["version"].as<int>(), 1);
+        QCOMPARE(data["zones"][0]["id"].Tag(), std::string("tag:yaml.org,2002:str"));
+        QCOMPARE(data["zones"][0]["name"].Tag(), std::string("tag:yaml.org,2002:str"));
+        auto mask = Mask::create(original, Mask::Keepout);
+        QVERIFY(mask.meta.zones.isEmpty());
+        mask.extra["map_editor_zones"] = data;
+        mask.meta.zones = original.meta.zones;
+        const auto raw = MapIO::encodeYaml(mask, "mask.pgm", true);
+        QVERIFY(!raw.contains("map_editor_zones"));
+        auto invalid = original;
+        invalid.meta.zones.append(invalid.meta.zones.first());
+        QVERIFY(throws([&] { MapIO::encodeYaml(invalid, "areas.pgm"); }));
+        invalid = original;
+        invalid.meta.zones[0].points[0].setX(std::numeric_limits<double>::infinity());
+        QVERIFY(throws([&] { MapIO::encodeYaml(invalid, "areas.pgm"); }));
+        const auto before = read(saved.yamlPath);
+        original.extra["detail"] = std::string(1024 * 1024, 'x');
+        QVERIFY(throws([&] { MapIO::savePair(original, saved.yamlPath, saved.imagePath); }));
+        QCOMPARE(read(saved.yamlPath), before);
+    }
+    void customAreasFollowGeometryAndUndo() {
+        Document doc; doc.newMap(16, 12, .05);
+        auto meta = doc.meta();
+        meta.zones = {{QStringLiteral("a"), QStringLiteral("Boundary"), {{1, 1}, {8, 3}, {5, 9}}}};
+        doc.editMetadata(meta);
+        doc.cropImage(QRect(2, 2, 10, 9));
+        const auto cropped = doc.meta();
+        QCOMPARE(cropped.zones[0].points, QList<QPointF>({{-1, -1}, {6, 1}, {3, 7}}));
+        const auto transform = QImage::trueMatrix(QTransform().rotate(27.5), 10, 9);
+        doc.rotateImage(27.5);
+        QCOMPARE(doc.meta().zones[0].id, meta.zones[0].id);
+        for (qsizetype i = 0; i < cropped.zones[0].points.size(); ++i)
+            QVERIFY(QLineF(doc.meta().zones[0].points[i], transform.map(cropped.zones[0].points[i])).length() < 1e-8);
+        const auto rotated = doc.meta();
+        doc.undo()->undo(); QCOMPARE(doc.meta().zones, cropped.zones);
+        doc.undo()->undo(); QCOMPARE(doc.meta().zones, meta.zones);
+        doc.undo()->redo(); doc.undo()->redo(); QCOMPARE(doc.meta().zones, rotated.zones);
+        auto far = doc.meta();
+        far.zones[0].points = {{1e9, 1e9}, {1e9 - 50, 1e9}, {1e9, 1e9 - 50}};
+        doc.editMetadata(far);
+        QVERIFY(throws([&] { doc.rotateImage(45); }));
+        QCOMPARE(doc.meta().zones, far.zones);
+    }
     void trinarySemanticsAndNegate() {
         auto m = MapIO::Metadata(); auto im = image(256, 1); for (int x = 0; x < 256; ++x) im.scanLine(0)[x] = uchar(x);
         for (int negate : {0, 1}) {
@@ -171,6 +228,46 @@ private slots:
         const auto before = read(saved.yamlPath); QDir().mkdir(dir.filePath("folder.pgm"));
         QVERIFY(throws([&] { MapIO::savePair(m, saved.yamlPath, dir.filePath("folder.pgm")); })); QCOMPARE(read(saved.yamlPath), before);
         QVERIFY(throws([&] { MapIO::savePair(m, dir.filePath("missing/a.yaml")); }));
+    }
+    void guiCustomAreasCanBeRenamedDeletedAndSaved() {
+        QTemporaryDir dir; const auto saved = MapIO::savePair(map(), dir.filePath("areas.yaml"));
+        MainWindow window; window.show(); QVERIFY(QTest::qWaitForWindowActive(&window)); window.openPath(saved.yamlPath);
+        auto *canvas = window.canvas(); canvas->fit();
+        window.findChild<QPushButton *>("areasWorkspace")->click();
+        auto *list = window.findChild<QListWidget *>("customAreasList");
+        auto *add = window.findChild<QPushButton *>("addCustomArea");
+        auto draw = [&](const QList<QPointF> &points) {
+            add->click();
+            for (const auto &point : points)
+                QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, canvas->screenPoint(point).toPoint());
+            QTest::keyClick(canvas, Qt::Key_Return);
+        };
+        draw({{2, 2}, {6, 2}, {6, 6}, {2, 6}});
+        QCOMPARE(list->count(), 1);
+        const auto firstId = list->currentItem()->data(Qt::UserRole).toString();
+        draw({{9, 4}, {13, 4}, {13, 8}, {9, 8}});
+        QCOMPARE(list->count(), 2);
+        QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, canvas->screenPoint({4, 4}).toPoint());
+        QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), firstId);
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = window.findChild<QInputDialog *>("customAreaNameDialog");
+            dialog->setTextValue("true");
+            dialog->accept();
+        });
+        window.findChild<QPushButton *>("renameCustomArea")->click();
+        QCOMPARE(list->currentItem()->text(), QString("true"));
+        QTest::keyClick(canvas, Qt::Key_Delete);
+        QCOMPARE(list->count(), 1);
+        window.findChild<QAction *>("undoAction")->trigger();
+        QCOMPARE(list->count(), 2);
+        auto *save = window.findChild<QAction *>("saveAction");
+        QVERIFY(save->isEnabled());
+        save->trigger();
+        window.openPath(saved.yamlPath);
+        window.findChild<QPushButton *>("areasWorkspace")->click();
+        QCOMPARE(list->count(), 2);
+        QCOMPARE(list->item(0)->text(), QString("true"));
+        QCOMPARE(MapIO::load(saved.yamlPath).image, map().image);
     }
     void guiPaintingAndMetadata() {
         QTemporaryDir dir; auto saved = MapIO::savePair(map(), dir.filePath("gui.yaml"));

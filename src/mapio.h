@@ -1,18 +1,28 @@
 #pragma once
 #include <QImage>
 #include <QByteArray>
+#include <QList>
 #include <QPointF>
 #include <QString>
 #include <yaml-cpp/yaml.h>
 
 namespace MapIO {
 constexpr qint64 MaxPixels = 32 * 1024 * 1024;
+constexpr int MaxZones = 64;
+constexpr int MaxZonePoints = 128;
+constexpr int MaxZoneNameLength = 80;
+struct Zone {
+    QString id, name;
+    QList<QPointF> points;
+    bool operator==(const Zone &other) const { return id == other.id && name == other.name && points == other.points; }
+};
 struct Metadata {
     double resolution = 0.05;
     double x = 0, y = 0, yaw = 0;
     int negate = 0;
     double occupied = 0.65, free = 0.196;
     QString mode = "trinary";
+    QList<Zone> zones;
     bool operator==(const Metadata &b) const;
     bool operator!=(const Metadata &b) const { return !(*this == b); }
 };
@@ -36,6 +46,7 @@ struct SaveResult {
 };
 // Throws std::runtime_error with a user-readable diagnostic.
 QString validate(const Metadata &meta, bool allowRaw = false);
+QString validateZones(const QList<Zone> &zones);
 bool sameFilePath(const QString &first, const QString &second);
 QImage readPgm(const QString &path, QByteArray *fingerprint = nullptr);
 QByteArray encodePgm(const QImage &image);

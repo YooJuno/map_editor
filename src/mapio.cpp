@@ -8,7 +8,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QTemporaryFile>
 #include <QUuid>
 #include <cmath>
@@ -159,12 +161,82 @@ void preflight(const QString &path) {
     QTemporaryFile probe(info.dir().filePath(".mapwright-write-XXXXXX"));
     if (!probe.open()) fail(I18n::text("폴더에 쓸 수 없습니다: ") + info.absolutePath());
 }
+
+constexpr auto ZonesKey = "map_editor_zones";
+constexpr qsizetype MaxYamlBytes = 1024 * 1024;
+
+QList<MapIO::Zone> readZones(const YAML::Node &data) {
+    if (!data) return {};
+    const auto invalid = [] { fail(I18n::text("커스텀 영역 형식이 올바르지 않습니다.")); };
+    if (!data.IsMap() || data["version"].as<int>(0) != 1) invalid();
+    const auto entries = data["zones"];
+    if (!entries.IsSequence() || entries.size() > MapIO::MaxZones) invalid();
+    QList<MapIO::Zone> zones;
+    for (const auto &entry : entries) {
+        if (!entry.IsMap() || !entry["id"].IsScalar() || !entry["name"].IsScalar()) invalid();
+        MapIO::Zone zone{
+            QString::fromStdString(entry["id"].as<std::string>()),
+            QString::fromStdString(entry["name"].as<std::string>()),
+            {}
+        };
+        const auto points = entry["points"];
+        if (!points.IsSequence() || points.size() < 3 || points.size() > MapIO::MaxZonePoints) invalid();
+        for (const auto &point : points) {
+            if (!point.IsSequence() || point.size() != 2) invalid();
+            zone.points.emplaceBack(point[0].as<double>(), point[1].as<double>());
+        }
+        zones.append(std::move(zone));
+    }
+    const auto error = MapIO::validateZones(zones);
+    if (!error.isEmpty()) fail(error);
+    return zones;
+}
+
+YAML::Node encodeZones(const QList<MapIO::Zone> &zones) {
+    YAML::Node data(YAML::NodeType::Map), entries(YAML::NodeType::Sequence);
+    data["version"] = 1;
+    for (const auto &zone : zones) {
+        YAML::Node entry(YAML::NodeType::Map), points(YAML::NodeType::Sequence);
+        entry["id"] = zone.id.toUtf8().toStdString();
+        entry["name"] = zone.name.toUtf8().toStdString();
+        // YAML 1.2 readers must keep labels such as "true" or "007" as strings.
+        entry["id"].SetTag("tag:yaml.org,2002:str");
+        entry["name"].SetTag("tag:yaml.org,2002:str");
+        for (const auto &point : zone.points) {
+            YAML::Node xy(YAML::NodeType::Sequence);
+            xy.push_back(point.x()); xy.push_back(point.y());
+            xy.SetStyle(YAML::EmitterStyle::Flow);
+            points.push_back(xy);
+        }
+        entry["points"] = points;
+        entries.push_back(entry);
+    }
+    data["zones"] = entries;
+    return data;
+}
 }
 
 namespace MapIO {
 bool sameFilePath(const QString &first, const QString &second) { return samePath(first, second); }
 bool Metadata::operator==(const Metadata &b) const {
-    return resolution == b.resolution && x == b.x && y == b.y && yaw == b.yaw && negate == b.negate && occupied == b.occupied && free == b.free && mode == b.mode;
+    return resolution == b.resolution && x == b.x && y == b.y && yaw == b.yaw && negate == b.negate && occupied == b.occupied && free == b.free && mode == b.mode && zones == b.zones;
+}
+QString validateZones(const QList<Zone> &zones) {
+    static const QRegularExpression idPattern(QStringLiteral("\\A[A-Za-z0-9_-]{1,64}\\z"));
+    const auto invalid = [] { return I18n::text("커스텀 영역 형식이 올바르지 않습니다."); };
+    if (zones.size() > MaxZones) return invalid();
+    QSet<QString> ids;
+    for (const auto &zone : zones) {
+        if (!idPattern.match(zone.id).hasMatch() || ids.contains(zone.id) ||
+            zone.name.trimmed().isEmpty() || zone.name.size() > MaxZoneNameLength ||
+            zone.points.size() < 3 || zone.points.size() > MaxZonePoints) return invalid();
+        ids.insert(zone.id);
+        for (const auto &point : zone.points) {
+            if (!std::isfinite(point.x()) || !std::isfinite(point.y()) ||
+                std::abs(point.x()) > 1e9 || std::abs(point.y()) > 1e9) return invalid();
+        }
+    }
+    return {};
 }
 QString validate(const Metadata &m, bool allowRaw) {
     if (!std::isfinite(m.resolution) || m.resolution <= 0) return I18n::text("resolution은 0보다 큰 유한한 값이어야 합니다.");
@@ -247,7 +319,7 @@ Map load(const QString &path, bool allowRaw) {
         }
     } else fail(I18n::text(".yaml, .yml 또는 .pgm 파일을 선택하세요."));
     try {
-        const auto yamlBytes = readFile(yamlPath, 1024 * 1024);
+        const auto yamlBytes = readFile(yamlPath, MaxYamlBytes);
         map.disk.yaml = QCryptographicHash::hash(yamlBytes, QCryptographicHash::Sha256);
         map.extra = YAML::Load(yamlBytes.toStdString());
         if (!map.extra.IsMap()) fail(I18n::text("YAML 최상위는 매핑이어야 합니다."));
@@ -269,8 +341,10 @@ Map load(const QString &path, bool allowRaw) {
         else if (neg == "false" || neg == "False" || neg == "FALSE") map.meta.negate = 0;
         else map.meta.negate = root["negate"].as<int>();
         if (root["mode"]) map.meta.mode = QString::fromStdString(root["mode"].as<std::string>());
+        if (!allowRaw) map.meta.zones = readZones(root[ZonesKey]);
         const auto error = validate(map.meta, allowRaw);
         if (!error.isEmpty()) fail(error);
+        map.extra.remove(ZonesKey);
         map.image = readPgm(map.imagePath, &map.disk.image); map.disk.captured = true;
         map.yamlPath = yamlPath;
         map.hasYaml = true;
@@ -289,14 +363,22 @@ QByteArray encodeYaml(const Map &map, const QString &relativeImage, bool allowRa
     root["origin"] = origin;
     root["negate"] = map.meta.negate; root["free_thresh"] = map.meta.free; root["occupied_thresh"] = map.meta.occupied;
     root["mode"] = map.meta.mode.toStdString();
+    root.remove(ZonesKey);
+    if (!allowRaw && !map.meta.zones.isEmpty()) {
+        const auto zoneError = validateZones(map.meta.zones);
+        if (!zoneError.isEmpty()) fail(zoneError);
+        root[ZonesKey] = encodeZones(map.meta.zones);
+    }
     YAML::Emitter out;
     out.SetDoublePrecision(std::numeric_limits<double>::max_digits10);
     out << root;
     if (!out.good()) fail(I18n::text("YAML 직렬화 실패"));
-    return QByteArray(out.c_str()) + "\n";
+    const QByteArray encoded = QByteArray(out.c_str()) + "\n";
+    if (encoded.size() > MaxYamlBytes) fail(I18n::text("YAML 파일은 1 MiB 이하여야 합니다."));
+    return encoded;
 }
 DiskSnapshot fingerprint(const QString &yamlPath, const QString &imagePath) {
-    return {fileHash(yamlPath, 1024 * 1024), fileHash(imagePath, MaxPixels * 12 + 1024 * 1024), true};
+    return {fileHash(yamlPath, MaxYamlBytes), fileHash(imagePath, MaxPixels * 12 + 1024 * 1024), true};
 }
 SaveResult savePair(const Map &map, const QString &yamlFile, const QString &imageFile, bool allowRaw, const DiskSnapshot &expected) {
     const auto yamlPath = absolute(yamlFile);

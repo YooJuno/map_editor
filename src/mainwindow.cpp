@@ -19,6 +19,8 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenuBar>
 #include <QPainter>
 #include <QMessageBox>
@@ -34,11 +36,15 @@
 #include <QStyleOptionButton>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
 
 namespace {
 constexpr double Rad = 3.14159265358979323846 / 180.;
+constexpr int AreasWorkspace = 6;
+bool geometryWorkspace(int mode) { return mode >= 3 && mode <= 5; }
 
 class NumberBox : public QDoubleSpinBox {
 public:
@@ -235,13 +241,16 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), worker_(this), do
     connect(canvas_, &Canvas::operationFailed, this, [this](const QString &message) { QMessageBox::critical(this, "Map Editor", message); });
     connect(canvas_, &Canvas::editingChanged, this, &MainWindow::refresh);
     connect(canvas_, &Canvas::regionSelectionChanged, this, &MainWindow::refresh);
+    connect(canvas_, &Canvas::customAreaDrawn, this, &MainWindow::addArea);
+    connect(canvas_, &Canvas::customAreaSelected, this, &MainWindow::selectArea);
+    connect(canvas_, &Canvas::customAreaDeleteRequested, this, &MainWindow::deleteArea);
     connect(canvas_, &Canvas::paintRequested, this, [this] {
         if (activeLayer_ == 0 || !activeDocument()->empty()) return;
         try { activeDocument()->replace(Mask::create(doc_.map(), activeLayer_ == 1 ? Mask::Keepout : Mask::SpeedPercent), false); }
         catch (const std::exception &error) { report(error); }
     });
     connect(canvas_, &Canvas::cropChanged, this, &MainWindow::updateCropFields);
-    connect(canvas_, &Canvas::geometryApplyRequested, this, [this] { if (workspaceMode_ == 5) applyMetadata(); else if (workspaceMode_ >= 3) applyGeometry(); });
+    connect(canvas_, &Canvas::geometryApplyRequested, this, [this] { if (workspaceMode_ == 5) applyMetadata(); else if (geometryWorkspace(workspaceMode_)) applyGeometry(); });
     connect(canvas_, &Canvas::previewCancelRequested, this, [this] { if (workspaceMode_ == 5) revertMetadata(); else resetGeometry(); });
     connect(canvas_, &Canvas::originPicked, this, [this](QPointF point) {
         previewOrigin(point, yaw_->value());
@@ -266,11 +275,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), worker_(this), do
         coordinates_->setText(QString(I18n::text("픽셀 %1, %2    좌표 %3, %4 m    값 %5 (%6)"))
             .arg(cell.x()).arg(cell.y()).arg(world.x(), 0, 'f', 3).arg(world.y(), 0, 'f', 3).arg(gray).arg(role));
     });
-    connect(&doc_, &Document::changed, this, &MainWindow::refresh);
+    connect(&doc_, &Document::changed, this, [this] { refreshAreas(); refresh(); });
     connect(&keepout_, &Document::changed, this, &MainWindow::refresh);
     connect(&speedMask_, &Document::changed, this, &MainWindow::refresh);
     connect(&doc_, &Document::loaded, this, [this] {
         changingLayers_ = true;
+        canvas_->setCustomAreaMode(false);
+        selectArea({});
         keepout_.clear(); speedMask_.clear(); activeLayer_ = 0;
         mapTool_ = Canvas::Pen; maskTool_ = Canvas::Polygon;
         workspaceMode_ = 0; resetGeometry(); workspaces_->button(0)->setChecked(true);
@@ -325,6 +336,7 @@ void MainWindow::refreshThemeIcons() {
     findChild<QToolButton *>("hideInspector")->setIcon(Icons::get(Icons::Chevron));
     findChild<QToolButton *>("cancelPolygon")->setIcon(Icons::get(Icons::Close));
     deleteRegion_->setIcon(Icons::get(Icons::Trash)); deselectRegion_->setIcon(Icons::get(Icons::Close));
+    addArea_->setIcon(Icons::get(Icons::Plus)); renameArea_->setIcon(Icons::get(Icons::Pen)); deleteArea_->setIcon(Icons::get(Icons::Trash));
     const Icons::Name toolIcons[]{Icons::Pen, Icons::Line, Icons::Rectangle, Icons::Fill, Icons::Hand, Icons::Picker, Icons::Polygon, Icons::Select};
     const QStringList labels{I18n::text("펜"), I18n::text("직선"), I18n::text("사각형"), I18n::text("채우기"), I18n::text("이동"), I18n::text("스포이드"), I18n::text("다각형"), I18n::text("구역 선택")};
     const QStringList keys{"B", "L", "R", "G", "H", "I", "P", "V"};
@@ -333,8 +345,8 @@ void MainWindow::refreshThemeIcons() {
         tools_->button(i)->setToolTip(i == Canvas::Picker ? I18n::text("스포이드 · 실제 픽셀값 가져오기 (I)") : labels[i] + " (" + keys[i] + ")");
     }
     tools_->button(Canvas::SelectRegion)->setToolTip(I18n::text("구역 선택 (V) · 같은 값으로 연결된 구역을 선택합니다."));
-    const Icons::Name navigationIcons[]{Icons::Map, Icons::Polygon, Icons::Polygon, Icons::Rotate, Icons::Crop, Icons::Origin};
-    for (int i = 0; i < 6; ++i) workspaces_->button(i)->setIcon(Icons::get(navigationIcons[i], QColor(i == 1 ? (dark ? "#dba397" : "#b56b61") : i == 2 ? (dark ? "#a0bfe0" : "#6586b0") : (dark ? "#c5cbd4" : "#535d6c"))));
+    const Icons::Name navigationIcons[]{Icons::Map, Icons::Polygon, Icons::Polygon, Icons::Rotate, Icons::Crop, Icons::Origin, Icons::Polygon};
+    for (int i = 0; i <= AreasWorkspace; ++i) workspaces_->button(i)->setIcon(Icons::get(navigationIcons[i], QColor(i == 1 ? (dark ? "#dba397" : "#b56b61") : i == 2 ? (dark ? "#a0bfe0" : "#6586b0") : i == AreasWorkspace ? (dark ? "#b7a2dc" : "#765b9c") : (dark ? "#c5cbd4" : "#535d6c"))));
     openAction_->setIcon(Icons::get(Icons::Open));
     saveAction_->setIcon(Icons::get(Icons::Save, QColor(dark ? "#e1e7ef" : "#4b5f7b")));
     undoAction_->setIcon(Icons::get(Icons::Undo)); redoAction_->setIcon(Icons::get(Icons::Redo));
@@ -345,10 +357,10 @@ QWidget *MainWindow::makeNavigation() {
     auto *panel = new QWidget; auto *column = new QVBoxLayout(panel);
     column->setContentsMargins(7, 12, 7, 12); column->setSpacing(7);
     workspaces_ = new QButtonGroup(this);
-    const QStringList labels{I18n::text("지도"), I18n::text("진입 금지"), I18n::text("속도 제한"), I18n::text("회전"), I18n::text("자르기"), I18n::text("원점")};
-    const QStringList names{"mapWorkspace", "keepoutWorkspace", "speedWorkspace", "rotateWorkspace", "cropWorkspace", "originWorkspace"};
-    const Icons::Name icons[]{Icons::Map, Icons::Polygon, Icons::Polygon, Icons::Rotate, Icons::Crop, Icons::Origin};
-    for (int i = 0; i < labels.size(); ++i) {
+    const QStringList labels{I18n::text("지도"), I18n::text("진입 금지"), I18n::text("속도 제한"), I18n::text("회전"), I18n::text("자르기"), I18n::text("원점"), I18n::text("영역")};
+    const QStringList names{"mapWorkspace", "keepoutWorkspace", "speedWorkspace", "rotateWorkspace", "cropWorkspace", "originWorkspace", "areasWorkspace"};
+    // Keep the numeric IDs used by the mask and geometry actions.
+    for (int i : {0, 1, 2, AreasWorkspace, 3, 4, 5}) {
         if (i == 3) {
             column->addSpacing(10); column->addWidget(rule());
             geometryLockHint_ = new QLabel; geometryLockHint_->setObjectName("navigationHint"); geometryLockHint_->setAlignment(Qt::AlignCenter); geometryLockHint_->setWordWrap(true);
@@ -356,9 +368,9 @@ QWidget *MainWindow::makeNavigation() {
         }
         auto *button = new DrawingButton(labels[i]); button->setObjectName(names[i]); button->setProperty("navigation", true);
         button->setCheckable(true); button->setFixedSize(68, 60);
-        button->setIcon(Icons::get(icons[i], QColor(i == 1 ? "#dba397" : i == 2 ? "#a0bfe0" : "#c5cbd4")));
-        button->setToolTip(i == 1 ? I18n::text("진입 금지 마스크 만들기 / 편집") : i == 2 ? I18n::text("속도 제한 마스크 만들기 / 편집") : labels[i]);
-        button->setAccessibleName(labels[i]); workspaces_->addButton(button, i); column->addWidget(button);
+        const auto accessible = i == AreasWorkspace ? I18n::text("커스텀 영역") : labels[i];
+        button->setToolTip(i == 1 ? I18n::text("진입 금지 마스크 만들기 / 편집") : i == 2 ? I18n::text("속도 제한 마스크 만들기 / 편집") : accessible);
+        button->setAccessibleName(accessible); workspaces_->addButton(button, i); column->addWidget(button);
     }
     workspaces_->button(0)->setChecked(true);
     connect(workspaces_, &QButtonGroup::idClicked, this, &MainWindow::selectWorkspace);
@@ -674,6 +686,8 @@ QWidget *MainWindow::makeProperties() {
     connect(clearMask_, &QPushButton::clicked, this, &MainWindow::clearMask);
     maskInstructions_ = new QLabel; maskInstructions_->setObjectName("instructions"); maskInstructions_->setWordWrap(true); maskLayout->addWidget(maskInstructions_);
     layout->addWidget(maskProperties_);
+    areasPanel_ = makeAreas();
+    layout->addWidget(areasPanel_);
     closeMasks_ = new QPushButton(I18n::text("마스크 모두 닫기")); closeMasks_->setObjectName("closeMasks"); layout->addWidget(closeMasks_);
     connect(closeMasks_, &QPushButton::clicked, this, &MainWindow::closeMasks);
     layout->addStretch();
@@ -690,6 +704,129 @@ QWidget *MainWindow::makeProperties() {
         connect(box, &QDoubleSpinBox::valueChanged, this, [this, box] { markField(box->objectName()); });
     connect(negate_, &QComboBox::currentIndexChanged, this, [this] { markField("negate"); });
     return scroll;
+}
+
+QWidget *MainWindow::makeAreas() {
+    auto *panel = new QWidget;
+    auto *layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(10);
+    layout->addWidget(sectionTitle(I18n::text("커스텀 영역")));
+    addArea_ = new QPushButton(I18n::text("영역 추가"));
+    addArea_->setObjectName("addCustomArea");
+    addArea_->setProperty("primary", true);
+    layout->addWidget(addArea_);
+    areasList_ = new QListWidget;
+    areasList_->setObjectName("customAreasList");
+    areasList_->setAccessibleName(I18n::text("커스텀 영역"));
+    areasList_->setTextElideMode(Qt::ElideRight);
+    areasList_->setMinimumHeight(128);
+    layout->addWidget(areasList_);
+    auto *actions = new QHBoxLayout;
+    renameArea_ = new QPushButton(I18n::text("이름 변경"));
+    renameArea_->setObjectName("renameCustomArea");
+    deleteArea_ = new QPushButton(I18n::text("구역 삭제"));
+    deleteArea_->setObjectName("deleteCustomArea");
+    actions->addWidget(renameArea_);
+    actions->addWidget(deleteArea_);
+    layout->addLayout(actions);
+    connect(addArea_, &QPushButton::clicked, this, [this] { selectTool(Canvas::Polygon); });
+    connect(areasList_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *item) {
+        canvas_->setSelectedArea(item ? item->data(Qt::UserRole).toString() : QString());
+        refresh();
+    });
+    connect(areasList_, &QListWidget::itemDoubleClicked, this, &MainWindow::renameArea);
+    connect(renameArea_, &QPushButton::clicked, this, &MainWindow::renameArea);
+    connect(deleteArea_, &QPushButton::clicked, this, &MainWindow::deleteArea);
+    return panel;
+}
+
+void MainWindow::refreshAreas() {
+    const auto &zones = doc_.meta().zones;
+    bool same = areasList_->count() == zones.size();
+    for (int row = 0; same && row < areasList_->count(); ++row) {
+        const auto *item = areasList_->item(row);
+        same = item->data(Qt::UserRole).toString() == zones[row].id && item->text() == zones[row].name;
+    }
+    if (same) return;
+    const auto *current = areasList_->currentItem();
+    const auto selected = current ? current->data(Qt::UserRole).toString() : QString();
+    QSignalBlocker block(areasList_);
+    areasList_->clear();
+    for (const auto &zone : zones) {
+        QPixmap chip(12, 12);
+        chip.fill(Canvas::areaColor(zone.id));
+        auto *item = new QListWidgetItem(QIcon(chip), zone.name, areasList_);
+        item->setData(Qt::UserRole, zone.id);
+        item->setToolTip(zone.name);
+    }
+    selectArea(selected);
+}
+void MainWindow::selectArea(const QString &id) {
+    int selected = -1;
+    for (int row = 0; row < areasList_->count(); ++row) {
+        if (areasList_->item(row)->data(Qt::UserRole).toString() == id) {
+            selected = row;
+            break;
+        }
+    }
+    QSignalBlocker block(areasList_);
+    areasList_->setCurrentRow(selected);
+    canvas_->setSelectedArea(selected >= 0 ? id : QString());
+    refresh();
+}
+void MainWindow::addArea(const QPolygonF &polygon) {
+    if (busy_ || workspaceMode_ != AreasWorkspace || doc_.empty()) return;
+    auto meta = doc_.meta();
+    if (meta.zones.size() >= MapIO::MaxZones) return;
+    double area = 0;
+    for (qsizetype i = 1; i + 1 < polygon.size(); ++i) {
+        const auto a = polygon[i] - polygon.first(), b = polygon[i + 1] - polygon.first();
+        area += a.x() * b.y() - a.y() * b.x();
+    }
+    if (std::abs(area) < 1e-8) {
+        statusBar()->showMessage(I18n::text("면적이 있는 다각형을 그려 주세요."), 4000);
+        return;
+    }
+    QString name;
+    int sequence = 0;
+    do { name = I18n::text("영역 %1").arg(++sequence); }
+    while (std::any_of(meta.zones.begin(), meta.zones.end(), [&name](const auto &zone) { return zone.name == name; }));
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    meta.zones.append({id, name, polygon});
+    try {
+        doc_.editMetadata(meta);
+        selectArea(id);
+        selectTool(Canvas::SelectRegion);
+    }
+    catch (const std::exception &error) { report(error); }
+}
+void MainWindow::renameArea() {
+    const auto *item = areasList_->currentItem();
+    if (busy_ || workspaceMode_ != AreasWorkspace || !item || canvas_->isEditing()) return;
+    const auto id = item->data(Qt::UserRole).toString();
+    QInputDialog dialog(this);
+    dialog.setObjectName("customAreaNameDialog");
+    dialog.setWindowTitle(I18n::text("이름 변경"));
+    dialog.setLabelText(I18n::text("영역 이름"));
+    dialog.setTextValue(item->text());
+    dialog.findChild<QLineEdit *>()->setMaxLength(MapIO::MaxZoneNameLength);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const auto name = dialog.textValue().trimmed();
+    if (name.isEmpty()) return;
+    auto meta = doc_.meta();
+    for (auto &zone : meta.zones) if (zone.id == id) zone.name = name;
+    try { doc_.editMetadata(meta); }
+    catch (const std::exception &error) { report(error); }
+}
+void MainWindow::deleteArea() {
+    const auto *item = areasList_->currentItem();
+    if (busy_ || workspaceMode_ != AreasWorkspace || !item || canvas_->isEditing()) return;
+    const auto id = item->data(Qt::UserRole).toString();
+    auto meta = doc_.meta();
+    meta.zones.removeIf([&id](const auto &zone) { return zone.id == id; });
+    try { doc_.editMetadata(meta); }
+    catch (const std::exception &error) { report(error); }
 }
 
 void MainWindow::makeActions() {
@@ -755,13 +892,17 @@ void MainWindow::makeActions() {
 
 void MainWindow::selectTool(int tool) {
     if (busy_) return;
-    if (workspaceMode_ >= 3) { selectWorkspace(activeLayer_); if (workspaceMode_ >= 3) return; }
-    if ((tool == Canvas::Polygon || tool == Canvas::SelectRegion) && activeLayer_ == 0) return;
+    if (geometryWorkspace(workspaceMode_)) { selectWorkspace(activeLayer_); if (geometryWorkspace(workspaceMode_)) return; }
+    if (workspaceMode_ == AreasWorkspace) {
+        if (tool != Canvas::Polygon && tool != Canvas::SelectRegion && tool != Canvas::Hand) return;
+        if (tool == Canvas::Polygon && doc_.meta().zones.size() >= MapIO::MaxZones) return;
+    } else if ((tool == Canvas::Polygon || tool == Canvas::SelectRegion) && activeLayer_ == 0) return;
     canvas_->finishEditing();
     currentTool_ = tool;
+    tools_->button(tool)->setChecked(true);
     const QStringList labels{I18n::text("펜"), I18n::text("직선"), I18n::text("사각형"), I18n::text("채우기"), I18n::text("이동"), I18n::text("스포이드"), I18n::text("다각형"), I18n::text("구역 선택")};
     toolTitle_->setText(labels.value(tool));
-    if (tool <= Canvas::Fill || tool == Canvas::Polygon) lastPaintTool_ = tool;
+    if (workspaceMode_ != AreasWorkspace && (tool <= Canvas::Fill || tool == Canvas::Polygon)) lastPaintTool_ = tool;
     canvas_->setTool(Canvas::Tool(tool));
     const int width = penSize_;
     { QSignalBlocker block(size_); size_->setValue(width); }
@@ -786,7 +927,7 @@ void MainWindow::undoEdit() {
         activeDocument()->undo()->undo();
         if (geometry) detachCleanMasks();
     }
-    if (workspaceMode_ >= 3) resetGeometry();
+    if (geometryWorkspace(workspaceMode_)) resetGeometry();
     } catch (const std::exception &error) { report(error); }
 }
 void MainWindow::redoEdit() {
@@ -798,7 +939,7 @@ void MainWindow::redoEdit() {
         activeDocument()->undo()->redo();
         if (geometry) detachCleanMasks();
     }
-    if (workspaceMode_ >= 3) resetGeometry();
+    if (geometryWorkspace(workspaceMode_)) resetGeometry();
     } catch (const std::exception &error) { report(error); }
 }
 void MainWindow::revertMetadata() {
@@ -834,6 +975,7 @@ MapIO::Metadata MainWindow::editedMetadata() const {
     return meta;
 }
 void MainWindow::refreshPalette() {
+    if (workspaceMode_ == AreasWorkspace) return;
     if (activeLayer_ > 0) {
         canvas_->setGray(maskColors_->checkedId() == 1 ? 0 : activeLayer_ == 1 ? 100 : speedPercent_->value());
         canvas_->setFilled(true);
@@ -929,7 +1071,7 @@ void MainWindow::selectWorkspace(int mode) {
     if (doc_.empty()) { workspaces_->button(workspaceMode_)->setChecked(true); return; }
     if (mode == workspaceMode_) { propertiesDock_->show(); canvas_->setFocus(); return; }
     canvas_->finishEditing();
-    if (mode >= 3 && hasDirtyMasks()) {
+    if (geometryWorkspace(mode) && hasDirtyMasks()) {
         workspaces_->button(workspaceMode_)->setChecked(true); canvas_->finishEditing();
         const auto task = QStringList{I18n::text("회전"), I18n::text("자르기"), I18n::text("원점 이동")}[mode - 3];
         QMessageBox dialog(QMessageBox::Information, task, I18n::text("마스크의 수정 사항을 먼저 저장하세요."), QMessageBox::NoButton, this);
@@ -943,14 +1085,17 @@ void MainWindow::selectWorkspace(int mode) {
     }
     if (workspaceMode_ == 5) revertMetadata();
     if (!applyMetadata()) { workspaces_->button(workspaceMode_)->setChecked(true); return; }
+    if (mode == AreasWorkspace && workspaceMode_ == 0) mapTool_ = currentTool_;
     const int target = mode <= 2 ? mode : 0;
     if (target != activeLayer_) layer_->setCurrentIndex(target);
     if (activeLayer_ != target) { workspaces_->button(workspaceMode_)->setChecked(true); return; }
     canvas_->finishEditing(); workspaceMode_ = mode;
+    canvas_->setCustomAreaMode(mode == AreasWorkspace);
     resetGeometry(); workspaces_->button(mode)->setChecked(true);
     if (mode == 3) canvas_->setTool(Canvas::Rotate);
     else if (mode == 4) canvas_->setTool(Canvas::Crop);
     else if (mode == 5) canvas_->setTool(Canvas::Origin);
+    else if (mode == AreasWorkspace) selectTool(Canvas::SelectRegion);
     else tools_->button(target == 0 ? mapTool_ : maskTool_)->click();
     propertiesDock_->show(); refresh(); canvas_->setFocus();
 }
@@ -971,11 +1116,13 @@ void MainWindow::selectLayer(int index) {
             (index == 1 ? keepoutVisible_ : speedVisible_)->setChecked(true);
             if (opacity_->value() == 0) opacity_->setValue(45);
         }
-        if (activeLayer_ == 0) mapTool_ = currentTool_; else maskTool_ = currentTool_;
+        if (activeLayer_ > 0) maskTool_ = currentTool_;
+        else if (workspaceMode_ != AreasWorkspace) mapTool_ = currentTool_;
         if (created && index > 0) maskTool_ = Canvas::Polygon;
         if (index > 0) maskColors_->button(0)->setChecked(true);
         workspaceMode_ = index; resetGeometry(); workspaces_->button(index)->setChecked(true);
         activeLayer_ = index;
+        canvas_->setCustomAreaMode(false);
         canvas_->setDocument(target);
         refresh();
         tools_->button(index == 0 ? mapTool_ : maskTool_)->click();
@@ -1039,6 +1186,7 @@ void MainWindow::closeMasks() {
     maskTool_ = Canvas::Polygon;
     workspaceMode_ = 0; workspaces_->button(0)->setChecked(true);
     { QSignalBlocker block(layer_); layer_->setCurrentIndex(0); }
+    canvas_->setCustomAreaMode(false);
     canvas_->setDocument(&doc_);
     changingLayers_ = false;
     refresh(); tools_->button(mapTool_ == Canvas::Polygon || mapTool_ == Canvas::SelectRegion ? Canvas::Pen : mapTool_)->click();
@@ -1091,7 +1239,7 @@ void MainWindow::sampleColor(int gray) {
 void MainWindow::refresh() {
     if (changingLayers_) return;
     auto *document = activeDocument();
-    const bool empty = doc_.empty(), mask = activeLayer_ > 0, geometry = workspaceMode_ >= 3;
+    const bool empty = doc_.empty(), mask = activeLayer_ > 0, geometry = geometryWorkspace(workspaceMode_), areas = workspaceMode_ == AreasWorkspace;
     const bool dirtyMasks = hasDirtyMasks();
     const bool activeChanged = document->dirty() || (!mask && (!pending_.isEmpty() || geometryPending())) || canvas_->isEditing();
     const bool changed = doc_.dirty() || keepout_.dirty() || speedMask_.dirty() || !pending_.isEmpty() || canvas_->isEditing() || geometryPending();
@@ -1105,25 +1253,37 @@ void MainWindow::refresh() {
     documentState_->setText(empty ? "" : geometryPending() || (workspaceMode_ == 5 && !pending_.isEmpty()) ? I18n::text("미리보기 · 적용 전") : activeChanged ? I18n::text("수정됨") : mask && !maskInUse(*document) ? I18n::text("구역 없음") : I18n::text("저장됨"));
     if (geometry) toolTitle_->setText(workspaceMode_ == 3 ? I18n::text("회전") : workspaceMode_ == 4 ? I18n::text("자르기") : I18n::text("원점 이동"));
     toolContext_->setText(geometry ? (workspaceMode_ == 3 ? I18n::text("시계 방향이 +각도입니다.") : workspaceMode_ == 4 ? I18n::text("남길 영역을 드래그하세요.") : I18n::text("월드 좌표 (0, 0)의 위치를 클릭하거나 드래그하세요.")) : currentTool_ == Canvas::Line ? I18n::text("A점 클릭 → B점 클릭 · Esc 취소") : mask ? (activeLayer_ == 1 ? I18n::text("진입 금지 구역") : QString(I18n::text("최대 속도의 %1%")).arg(speedPercent_->value())) : "");
+    if (areas) {
+        toolTitle_->setText(I18n::text("커스텀 영역"));
+        if (currentTool_ == Canvas::Polygon) toolContext_->setText(I18n::text("지도에서 점을 찍고 Enter로 영역을 완성하세요."));
+    }
     details_->setText(empty ? QString(I18n::text("지도를 열면 레이어와 좌표를\n여기에서 조정할 수 있습니다.")) : QString("%1 × %2 px\n%3 × %4 m%5").arg(doc_.image().width()).arg(doc_.image().height())
         .arg(doc_.image().width() * doc_.meta().resolution, 0, 'f', 2).arg(doc_.image().height() * doc_.meta().resolution, 0, 'f', 2)
         .arg(mask || document->map().hasYaml ? "" : I18n::text("\nYAML 없음 (저장 시 생성)")));
     const bool visible = !mask || ((activeLayer_ == 1 ? keepoutVisible_->isChecked() : speedVisible_->isChecked()) && opacity_->value() > 0);
     toolPanel_->setEnabled(!empty && (visible || canvas_->polygonPointCount() > 0));
-    toolTitle_->setVisible(geometry); toolDivider_->setVisible(geometry);
+    toolTitle_->setVisible(geometry || areas); toolDivider_->setVisible(geometry || areas);
     drawingRail_->setVisible(!geometry);
     geometryLockHint_->setVisible(empty || dirtyMasks);
     geometryLockHint_->setText(empty ? I18n::text("지도 열기 필요") : I18n::text("마스크 수정 중\n저장 후 좌표 편집"));
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i <= AreasWorkspace; ++i) {
         workspaces_->button(i)->setEnabled(!empty);
-        workspaces_->button(i)->setProperty("locked", i >= 3 && dirtyMasks); workspaces_->button(i)->update();
-        if (i >= 3) workspaces_->button(i)->setToolTip(dirtyMasks ? I18n::text("마스크 수정 사항을 저장하면 지도 크기와 좌표를 변경할 수 있습니다.") : QStringList{I18n::text("회전 미리보기"), I18n::text("지도 여백 자르기"), I18n::text("원점 위치 지정")}[i - 3]);
+        workspaces_->button(i)->setProperty("locked", geometryWorkspace(i) && dirtyMasks); workspaces_->button(i)->update();
+        if (geometryWorkspace(i)) workspaces_->button(i)->setToolTip(dirtyMasks ? I18n::text("마스크 수정 사항을 저장하면 지도 크기와 좌표를 변경할 수 있습니다.") : QStringList{I18n::text("회전 미리보기"), I18n::text("지도 여백 자르기"), I18n::text("원점 위치 지정")}[i - 3]);
     }
     workspaces_->button(workspaceMode_)->setChecked(true);
     for (int i = 0; i <= Canvas::SelectRegion; ++i) tools_->button(i)->setEnabled(!empty && (visible || i == Canvas::Hand));
     propertiesPanel_->setEnabled(!empty);
     layer_->setEnabled(!empty);
-    baseProperties_->setVisible(!empty && !mask && (!geometry || workspaceMode_ == 5)); maskProperties_->setVisible(!empty && mask);
+    baseProperties_->setVisible(!empty && !mask && !areas && (!geometry || workspaceMode_ == 5)); maskProperties_->setVisible(!empty && mask);
+    areasPanel_->setVisible(!empty && areas);
+    const bool canAddArea = doc_.meta().zones.size() < MapIO::MaxZones;
+    addArea_->setEnabled(canAddArea && !canvas_->isEditing());
+    addArea_->setToolTip(canAddArea ? QString() : I18n::text("영역을 최대 %1개까지 만들 수 있습니다.").arg(MapIO::MaxZones));
+    areasList_->setVisible(areasList_->count() > 0);
+    const bool canEditArea = areasList_->currentItem() && !canvas_->isEditing();
+    renameArea_->setEnabled(canEditArea); deleteArea_->setEnabled(canEditArea);
+    renameArea_->setVisible(areasList_->count() > 0); deleteArea_->setVisible(areasList_->count() > 0);
     originHelp_->setVisible(workspaceMode_ == 5);
     resolutionPanel_->setVisible(workspaceMode_ != 5);
     auto *advancedToggle = findChild<QToolButton *>("advancedToggle"); advancedToggle->setVisible(workspaceMode_ != 5);
@@ -1143,16 +1303,21 @@ void MainWindow::refresh() {
     toolContext_->setVisible(polygonPoints == 0);
     applyGeometry_->setEnabled(previewPending && !dirtyMasks); resetGeometry_->setEnabled(previewPending);
     geometryStatus_->setText(workspaceMode_ == 3 ? I18n::text("미리보기입니다. 적용 전에는 원본 픽셀이 바뀌지 않습니다.") : canvas_->cropSelection().isEmpty() ? I18n::text("남길 영역을 선택하세요.") : QString(I18n::text("남길 크기: %1 × %2 px\nEnter로 적용 · Esc로 선택 취소")).arg(canvas_->cropSelection().width()).arg(canvas_->cropSelection().height()));
-    layersPanel_->setVisible(!empty && hasMasks() && !geometry); paletteNote_->setVisible(!empty && !geometry);
+    layersPanel_->setVisible(!empty && hasMasks() && !geometry); paletteNote_->setVisible(!empty && !geometry && !areas);
     findChild<QCheckBox *>("showAxes")->setVisible(!empty && !geometry);
     const auto rules = propertiesPanel_->findChildren<QFrame *>("sectionRule");
     for (qsizetype i = 0; i < rules.size(); ++i) rules[i]->setVisible(!empty && (i == 0 || (hasMasks() && !geometry)));
-    paintColorPanel_->setVisible(!geometry && currentTool_ != Canvas::Hand && currentTool_ != Canvas::SelectRegion);
+    paintColorPanel_->setVisible(!geometry && !areas && currentTool_ != Canvas::Hand && currentTool_ != Canvas::SelectRegion);
     colorPanel_->setVisible(!mask); maskColorPanel_->setVisible(mask);
-    filled_->setVisible(!geometry && !mask && currentTool_ == Canvas::Rectangle);
-    brushPanel_->setVisible(!geometry && (currentTool_ == Canvas::Pen || currentTool_ == Canvas::Line || currentTool_ == Canvas::Rectangle));
-    tools_->button(Canvas::Polygon)->setVisible(mask); tools_->button(Canvas::Polygon)->setEnabled(!empty && mask && visible);
-    tools_->button(Canvas::SelectRegion)->setVisible(mask); tools_->button(Canvas::SelectRegion)->setEnabled(!empty && mask && visible);
+    filled_->setVisible(!geometry && !mask && !areas && currentTool_ == Canvas::Rectangle);
+    brushPanel_->setVisible(!geometry && !areas && (currentTool_ == Canvas::Pen || currentTool_ == Canvas::Line || currentTool_ == Canvas::Rectangle));
+    for (int i = Canvas::Pen; i <= Canvas::Fill; ++i) tools_->button(i)->setVisible(!areas);
+    tools_->button(Canvas::Polygon)->setVisible(mask || areas);
+    tools_->button(Canvas::Polygon)->setEnabled(!empty && (areas ? canAddArea : mask && visible));
+    tools_->button(Canvas::Polygon)->setToolTip(areas ? I18n::text("영역 다각형 그리기 (P)") : I18n::text("다각형") + " (P)");
+    tools_->button(Canvas::SelectRegion)->setVisible(mask || areas);
+    tools_->button(Canvas::SelectRegion)->setEnabled(!empty && (areas || (mask && visible)));
+    tools_->button(Canvas::SelectRegion)->setToolTip(areas ? I18n::text("지도에서 영역 선택 (V)") : I18n::text("구역 선택 (V) · 같은 값으로 연결된 구역을 선택합니다."));
     for (auto *field : {resolution_, x_, y_, yaw_}) field->setEnabled(!dirtyMasks);
     geometryHint_->setVisible(dirtyMasks);
     closeMasks_->setVisible(hasMasks());

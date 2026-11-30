@@ -13,6 +13,7 @@ import {
   type Rect,
 } from './map';
 import { joinRects, RasterCache } from './raster-cache';
+import { maxZonePoints, zoneColor } from './zones';
 export type Tool =
   | 'pen'
   | 'line'
@@ -46,6 +47,9 @@ type Props = {
   angle: number;
   rect: Rect | null;
   selection: Selection | null;
+  showZones?: boolean;
+  drawingZones?: boolean;
+  selectedZoneId?: string;
   disabled: boolean;
   onStroke: (doc: MapDoc, bounds: Rect) => void;
   onShape: (points: Point[]) => void;
@@ -171,6 +175,8 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
     props.angle,
     props.rect,
     props.selection,
+    props.showZones,
+    props.selectedZoneId,
     props.disabled,
   ]);
   useEffect(() => {
@@ -296,6 +302,30 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
         } else raster.drop(layer);
       }
       ctx.globalAlpha = 1;
+      const zoneData = p.showZones && d.meta.map_editor_zones;
+      if (zoneData && zoneData.zones.length) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, d.width, d.height);
+        ctx.clip();
+        for (const { id, points } of zoneData.zones) {
+          const selected = p.selectedZoneId === id;
+          const color = zoneColor(id);
+          ctx.beginPath();
+          ctx.moveTo(...points[0]);
+          for (let index = 1; index < points.length; index++) ctx.lineTo(...points[index]);
+          ctx.closePath();
+          ctx.globalAlpha = selected ? 0.36 : 0.22;
+          ctx.fillStyle = color;
+          ctx.fill('evenodd');
+          ctx.globalAlpha = selected ? 1 : 0.78;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = (selected ? 2.5 : 1.5) / z;
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
       ctx.strokeStyle = '#8da6cf';
       ctx.lineWidth = 1.5 / z;
       const box = p.tool === 'crop' ? p.rect : p.selection?.bounds;
@@ -514,13 +544,15 @@ export const MapCanvas = forwardRef<CanvasHandle, Props>(function MapCanvas(prop
           p.onPick(layerBytes(p.doc, p.layer)?.[y * p.doc.width + x] || 0);
       } else if (p.tool === 'fill' || p.tool === 'select') p.onClick(at);
       else if (p.tool === 'polygon') {
+        if (p.drawingZones && (at.x < 0 || at.y < 0 || at.x > p.doc.width || at.y > p.doc.height))
+          return;
         if (
           points.length >= 3 &&
           Math.hypot(points[0].x - at.x, points[0].y - at.y) * camera.zoom <
             (e.pointerType === 'touch' ? 18 : 9)
         )
           finish();
-        else {
+        else if (!p.drawingZones || points.length < maxZonePoints) {
           points.push(at);
           p.onPoints(points.length);
         }

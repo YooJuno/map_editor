@@ -172,6 +172,24 @@ void Canvas::setMaskLayers(Document *keepout, Document *speed) {
     keepout_ = keepout; speed_ = speed;
     for (auto *layer : {keepout, speed}) if (layer) connect(layer, &Document::changed, this, [this] { clearRegionSelection(); update(); });
 }
+void Canvas::setCustomAreaMode(bool active) {
+    if (customAreaMode_ == active) return;
+    finishEditing();
+    customAreaMode_ = active;
+    update();
+}
+void Canvas::setSelectedArea(const QString &id) {
+    if (selectedArea_ == id) return;
+    selectedArea_ = id;
+    update();
+}
+QColor Canvas::areaColor(const QString &id) {
+    static const QColor colors[]{QColor("#aa88c6"), QColor("#bf9170"), QColor("#7395bd"),
+        QColor("#ba7d90"), QColor("#948bbd"), QColor("#bd9e57")};
+    int index = 0;
+    for (const auto c : id) index = (index * 31 + c.unicode()) % 6;
+    return colors[index];
+}
 bool Canvas::editableVisible() const {
     return (doc_ == base_ || maskOpacity_ > 0) && (doc_ != keepout_ || showKeepout_) && (doc_ != speed_ || showSpeed_);
 }
@@ -216,7 +234,21 @@ void Canvas::selectRegion(QPoint point) {
         emit operationFailed(QString::fromUtf8(error.what()));
     }
 }
+void Canvas::selectCustomArea(QPointF point) {
+    const auto &zones = base_->meta().zones;
+    for (auto it = zones.crbegin(); it != zones.crend(); ++it) {
+        if (QPolygonF(it->points).containsPoint(point, Qt::OddEvenFill)) {
+            emit customAreaSelected(it->id);
+            return;
+        }
+    }
+    emit customAreaSelected({});
+}
 void Canvas::deleteSelectedRegion() {
+    if (customAreaMode_) {
+        if (!editLocked_ && !selectedArea_.isEmpty()) emit customAreaDeleteRequested();
+        return;
+    }
     if (editLocked_ || !hasRegionSelection() || doc_ == base_ || !editableVisible()) return;
     if (draftSourceKey_ != doc_->image().cacheKey() || draft_.isNull()) { clearRegionSelection(); return; }
     const auto area = regionSelection_;
@@ -355,7 +387,9 @@ QRect Canvas::strokeBounds(QPoint from, QPoint to) const {
 }
 void Canvas::updateShapePreview() {
     if (!drawing_ || doc_->empty()) return;
-    previewTimer_.stop(); restoreDraft();
+    previewTimer_.stop();
+    if (customAreaMode_) { update(); return; }
+    restoreDraft();
     if (draft_.isNull()) return;
     if (tool_ == Polygon) {
         auto points = polygon_;
@@ -396,6 +430,23 @@ void Canvas::zoomAt(double factor, QPointF anchor) {
     if (tool_ == Line && drawing_ && inside_) { last_ = pixelPoint(mouse_); if (!previewTimer_.isActive()) previewTimer_.start(); }
     emit zoomChanged(scale_); update();
 }
+void Canvas::paintCustomAreas(QPainter &painter) const {
+    if (base_->meta().zones.isEmpty()) return;
+    painter.save();
+    painter.setClipRect(QRectF(base_->image().rect()), Qt::IntersectClip);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    for (const auto &zone : base_->meta().zones) {
+        auto color = areaColor(zone.id);
+        const bool selected = customAreaMode_ && zone.id == selectedArea_;
+        QPen pen(color, selected ? 2.5 : 1.5);
+        pen.setCosmetic(true);
+        painter.setPen(pen);
+        color.setAlpha(selected ? 90 : 55);
+        painter.setBrush(color);
+        painter.drawPolygon(QPolygonF(zone.points), Qt::OddEvenFill);
+    }
+    painter.restore();
+}
 void Canvas::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), QColor(Theme::isDark() ? "#191c21" : "#303236"));
@@ -416,7 +467,9 @@ void Canvas::paintEvent(QPaintEvent *) {
         const QRectF target(offset_, QSizeF(previewSize_) * scale_);
         const auto gray = MapIO::unknownGray(base_->meta()); p.fillRect(target, QColor(gray, gray, gray));
         p.save(); p.translate(offset_); p.scale(scale_, scale_); p.setTransform(previewTransform_, true);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, false); p.drawImage(QPointF(), base_->image()); p.restore();
+        p.setRenderHint(QPainter::SmoothPixmapTransform, false); p.drawImage(QPointF(), base_->image());
+        paintCustomAreas(p);
+        p.restore();
         p.setPen(QPen(QColor(147, 160, 180, 150), 1, Qt::DashLine));
         p.drawLine(QPointF(target.center().x(), target.top()), QPointF(target.center().x(), target.bottom()));
         p.drawLine(QPointF(target.left(), target.center().y()), QPointF(target.right(), target.center().y()));
@@ -435,7 +488,7 @@ void Canvas::paintEvent(QPaintEvent *) {
         }
         return;
     }
-    const auto &image = drawing_ && doc_ == base_ && !draft_.isNull() ? draft_ : base_->image();
+    const auto &image = drawing_ && !customAreaMode_ && doc_ == base_ && !draft_.isNull() ? draft_ : base_->image();
     const QRectF target(offset_, QSizeF(image.size()) * scale_);
     p.setRenderHint(QPainter::SmoothPixmapTransform, false);
     p.drawImage(target, image);
@@ -452,6 +505,11 @@ void Canvas::paintEvent(QPaintEvent *) {
     };
     overlay(speed_, showSpeed_, true);
     overlay(keepout_, showKeepout_, false);
+    if (customAreaMode_ || tool_ == Crop || tool_ == Origin) {
+        p.save(); p.translate(offset_); p.scale(scale_, scale_);
+        paintCustomAreas(p);
+        p.restore();
+    }
     p.setPen(QColor("#111419")); p.drawRect(target);
     if (scale_ >= 10) {
         p.save(); p.setClipRect(target);
@@ -507,6 +565,13 @@ void Canvas::paintEvent(QPaintEvent *) {
     if (tool_ == Polygon && drawing_ && !polygon_.isEmpty()) {
         p.save(); p.translate(offset_); p.scale(scale_, scale_);
         p.setRenderHint(QPainter::Antialiasing);
+        if (customAreaMode_) {
+            p.setClipRect(QRectF(image.rect()), Qt::IntersectClip);
+            auto preview = polygon_;
+            if (inside_) preview << polygonHover_;
+            p.setPen(Qt::NoPen); p.setBrush(QColor(150, 120, 195, 55));
+            if (preview.size() >= 3) p.drawPolygon(preview, Qt::OddEvenFill);
+        }
         p.setPen(QPen(QColor("#f5a623"), 1.5 / scale_));
         p.setBrush(Qt::NoBrush); p.drawPolyline(polygon_);
         p.drawLine(polygon_.last(), polygonHover_);
@@ -613,7 +678,11 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
         setCropSelection(QRect(cropStart_, cropStart_)); return;
     }
     if (tool_ == SelectRegion) {
-        if (insideImage(e->position())) selectRegion(pixelPoint(e->position())); else clearRegionSelection();
+        if (customAreaMode_) {
+            if (insideImage(e->position())) selectCustomArea(mapPoint(e->position()));
+            else emit customAreaSelected({});
+        } else if (insideImage(e->position())) selectRegion(pixelPoint(e->position()));
+        else clearRegionSelection();
         return;
     }
     if (!insideImage(e->position())) return;
@@ -628,10 +697,16 @@ void Canvas::mousePressEvent(QMouseEvent *e) {
     }
     if (doc_->empty()) { emit paintRequested(); if (doc_->empty()) return; }
     if (tool_ == Polygon) {
-        if (!drawing_) { if (!prepareDraft()) return; drawing_ = true; }
+        if (!drawing_) {
+            if (customAreaMode_) {
+                if (base_->meta().zones.size() >= MapIO::MaxZones) return;
+            } else if (!prepareDraft()) return;
+            drawing_ = true;
+        }
         const auto point = mapPoint(e->position());
         if (polygon_.size() >= 3 && QLineF(screenPoint(polygon_.first()), e->position()).length() <= 7) { finishPolygon(); return; }
-        if (polygon_.isEmpty() || QLineF(polygon_.last(), point).length() > .01) polygon_ << point;
+        if ((!customAreaMode_ || polygon_.size() < MapIO::MaxZonePoints) &&
+            (polygon_.isEmpty() || QLineF(polygon_.last(), point).length() > .01)) polygon_ << point;
         polygonHover_ = point; updateShapePreview();
         emit editingChanged(); update(); return;
     }
@@ -732,6 +807,12 @@ void Canvas::mouseDoubleClickEvent(QMouseEvent *e) {
 void Canvas::finishPolygon() {
     if (!drawing_) return;
     if (polygon_.size() < 3) { cancelStroke(); return; }
+    if (customAreaMode_) {
+        const auto points = std::move(polygon_);
+        cancelStroke();
+        emit customAreaDrawn(points);
+        return;
+    }
     polygonHover_ = polygon_.last(); updateShapePreview();
     finishStroke();
 }
@@ -755,7 +836,11 @@ void Canvas::wheelEvent(QWheelEvent *e) { if (!rotatingImage_ && !rotatingOrigin
 void Canvas::keyPressEvent(QKeyEvent *e) {
     if (editLocked_ && e->key() != Qt::Key_Space) { e->accept(); return; }
     if (tool_ == SelectRegion && (e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace)) { deleteSelectedRegion(); e->accept(); return; }
-    if (tool_ == SelectRegion && e->key() == Qt::Key_Escape) { clearRegionSelection(); e->accept(); return; }
+    if (tool_ == SelectRegion && e->key() == Qt::Key_Escape) {
+        if (customAreaMode_) emit customAreaSelected({});
+        else clearRegionSelection();
+        e->accept(); return;
+    }
     if ((tool_ == Crop || tool_ == Origin || rotationPreview_) && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter)) { stopGeometryDrag(); emit geometryApplyRequested(); e->accept(); }
     else if ((rotationPreview_ || tool_ == Origin) && e->key() == Qt::Key_Escape) { stopGeometryDrag(); emit previewCancelRequested(); e->accept(); }
     else if (tool_ == Crop && e->key() == Qt::Key_Escape) { selectingCrop_ = false; setCropSelection({}); e->accept(); }

@@ -31,6 +31,11 @@ Use Nav2 Filter Info type **0** for keepout or **1** for percentage speed, with 
 Standard Nav2 filters require **zero yaw**. The editor preserves the map's coordinates.
 On desktop, save modified masks before changing map geometry; on the web, transforms apply to every layer.
 
+### Custom areas
+
+Choose **Areas** and **Add area** to draw a polygon. Select it in the list to rename or delete it.
+Areas are saved in the map YAML under `map_editor_zones`. Point coordinates are image pixels measured from the top-left corner.
+
 ### Shared workspaces (web)
 
 Sign in with Google to save maps. On mobile, edits are kept locally during sign-in; tap Save after returning. Create a workspace from the sidebar and share its link.
