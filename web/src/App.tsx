@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ArrowLeft,
-  CircleHelp,
   Download,
   Info,
   LoaderCircle,
@@ -834,20 +833,7 @@ export default function App() {
               <Info size={17} />
               {t('mapInfo')}
             </button>
-            <button disabled={tutorialIndex !== null} onClick={startTutorial}>
-              <CircleHelp size={17} />
-              {tutorialLabels[lang].name}
-            </button>
           </Popover>
-        )}
-        {(!current || !compact) && (
-          <IconButton
-            title={tutorialLabels[lang].name}
-            disabled={busy || tutorialIndex !== null}
-            onClick={startTutorial}
-          >
-            <CircleHelp size={19} />
-          </IconButton>
         )}
 
         <AccountMenu
@@ -857,6 +843,8 @@ export default function App() {
           theme={theme}
           t={t}
           busy={busy || !authReady}
+          tutorialDisabled={busy || tutorialIndex !== null}
+          onTutorial={startTutorial}
           onLang={setLang}
           onTheme={setTheme}
           onLogin={() =>

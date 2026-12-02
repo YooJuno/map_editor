@@ -1473,6 +1473,31 @@ details[open] > summary > svg {
   color: var(--text);
   font-size: 12px;
 }
+.account-contact {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-radius: 6px;
+}
+.account-contact:hover {
+  background: var(--line);
+}
+.account-contact-email {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+@media (max-height: 460px) {
+  .account-popover {
+    max-height: calc(
+      var(--app-height, 100dvh) - 72px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+    );
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+}
 @keyframes account-menu-in {
   from {
     opacity: 0;

@@ -8,7 +8,7 @@ Edit PGM/YAML maps and Nav2 keepout or speed masks.
 
 ## Use
 
-Use the **?** button in the web app for a guided practice session with the bundled example map.
+Open **Account → Tutorial** in the web app to practice with the bundled example map.
 
 1. Open a YAML/PGM pair on desktop, or upload the pair or a ZIP on the web.
 2. Choose a layer, then draw, fill, crop, rotate, or adjust the origin.

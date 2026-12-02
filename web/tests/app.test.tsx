@@ -411,6 +411,13 @@ describe('library and editor integration', () => {
 });
 
 describe('tutorial practice isolation', () => {
+  function startFromAccount() {
+    expect(screen.queryByRole('button', { name: '튜토리얼', exact: true })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '계정' }));
+    const menu = within(screen.getByRole('dialog', { name: '계정' }));
+    fireEvent.click(menu.getByRole('button', { name: '튜토리얼', exact: true }));
+    expect(screen.queryByRole('dialog', { name: '계정' })).toBeNull();
+  }
   beforeEach(() => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -429,7 +436,7 @@ describe('tutorial practice isolation', () => {
   });
   it('opens a practice map and never calls cloud save', async () => {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: '튜토리얼' }));
+    startFromAccount();
     await screen.findByRole('region', { name: '튜토리얼' });
     expect(screen.getByText('예제 지도')).toBeTruthy();
     const name = screen.getByRole('textbox', { name: '지도 이름' });
@@ -443,12 +450,31 @@ describe('tutorial practice isolation', () => {
   });
   it('advances instructions and restores the previous step', async () => {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: '튜토리얼' }));
+    startFromAccount();
     await screen.findByRole('region', { name: '튜토리얼' });
     fireEvent.click(screen.getByRole('button', { name: '다음' }));
     expect(screen.getByText('세 가지 색')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '이전' }));
     expect(screen.getByText('예제 지도')).toBeTruthy();
+  });
+  it('keeps tutorial out of the compact editor map actions', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    render(<App />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: '더 보기' }));
+    const mapActions = within(screen.getByRole('dialog', { name: '더 보기' }));
+    expect(mapActions.getByRole('button', { name: /다운로드/ })).toBeTruthy();
+    expect(mapActions.queryByRole('button', { name: '튜토리얼', exact: true })).toBeNull();
+    fireEvent.pointerDown(document.body);
+    startFromAccount();
+    await screen.findByRole('region', { name: '튜토리얼' });
+    fireEvent.click(screen.getByRole('button', { name: '계정' }));
+    const menu = within(screen.getByRole('dialog', { name: '계정' }));
+    expect(menu.getByRole<HTMLButtonElement>('button', { name: '튜토리얼' }).disabled).toBe(true);
   });
 });
 
